@@ -1,4 +1,4 @@
-# Tshiatūn(切韻)
+# TshiatŪn(切韻)
 
 **Autosegmental sound-change engine** — 自體段音變演化引擎。
 多層音韻表徵(聲調、鼻化、和諧為一等公民)、歷時音變規則 DSL、莫拉級韻律結構。
