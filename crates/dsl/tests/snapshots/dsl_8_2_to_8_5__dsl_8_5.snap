@@ -1,0 +1,9 @@
+---
+source: crates/dsl/tests/dsl_8_2_to_8_5.rs
+expression: t
+---
+*papipa (stem=[0,4))
+  input              p a p i p a
+  atr-source         p a p i p a  |  (+ATR)@0
+  dock-atr           p a p i p a  |  +ATR~μ1
+  atr-spread         p a p i p a  |  +ATR~μ0~μ1

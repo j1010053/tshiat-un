@@ -1,0 +1,14 @@
+[package]
+name = "tshiatun-cli"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "M0 acceptance CLI: rules file + word list -> derivations with trace"
+
+[[bin]]
+name = "tshiatun"
+path = "src/main.rs"
+
+[dependencies]
+tshiatun-core = { path = "../core" }
+tshiatun-dsl = { path = "../dsl" }

@@ -1,0 +1,10 @@
+---
+source: crates/dsl/tests/dsl_8_2_to_8_5.rs
+expression: t
+---
+*adá (L from tonogenesis)
+  input              a d a
+  tonogenesis        a d a  |  (L)@0
+  dock-tone          a d a  |  L~μ1
+  final-vowel-loss   a d  |  (L)@0
+  redock             a d  |  L~μ0
