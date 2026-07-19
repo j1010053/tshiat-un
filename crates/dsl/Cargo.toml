@@ -8,7 +8,7 @@ description = "Tier sound-change DSL front-end: logos lexer + chumsky parser + l
 [dependencies]
 tshiatun-core = { path = "../core" }
 logos = "0.14"                 # I6:lexer
-chumsky = "0.9"                # I6:parser(錯誤恢復)
+chumsky = { version = "0.9", default-features = false, features = ["std", "ahash"] } # I6:逐行 parser,不需 native stacker
 unicode-normalization = "0.1"  # I6:入口 NFC 正規化
 thiserror = "2"
 

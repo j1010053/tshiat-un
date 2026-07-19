@@ -1,41 +1,48 @@
-//! conlang CLI — 獨立音變 DSL(P20 路徑 A)。
-//!
-//! 契約:`(規則檔, 詞表) → 詞表′`(修補05 §1.1)。
-//! 預設輸出**純詞表′**(一行一詞,管線友善);`--trace` 印逐規則推導表(含 spell-out)。
-//! IO/println 只住殼層;core/dsl 維持 WASM-safe(M0 §1.2)。
+//! Command-line runner and Lexurgy source converter.
 
 use std::process::ExitCode;
 
 use tshiatun_core::repr::notation;
+use tshiatun_dsl::lexurgy::{convert_lsc, ConversionOptions, DiagnosticSeverity};
 use tshiatun_dsl::{build_word, compile, run_program, surface, Program};
 
-const USAGE: &str = "usage: conlang [--trace] <rules.qy> <words.txt>
-       conlang --help | --version
+const USAGE: &str = "usage:
+  tshiatun [--trace] <rules.qy> <words.txt>
+  tshiatun convert lexurgy [--strict] [-o <output.qy>] <input.lsc>
+  tshiatun --help | --version
 
-  (規則檔, 詞表) → 詞表′:對詞表逐詞套用規則檔,輸出演化後詞形。
-  預設一行一詞;--trace 印逐規則推導表(每 commit 一行)與 spell-out。
-  詞表:一行一詞;空行與 /* 開頭行略過。";
+`convert lexurgy` converts supported segmental Lexurgy syntax to qy.
+Without -o, converted source is written to stdout. Deferred constructs are
+preserved as comments with warnings; --strict rejects them instead.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "convert") {
+        convert_command(&args[1..])
+    } else {
+        run_command(&args)
+    }
+}
+
+fn run_command(args: &[String]) -> ExitCode {
     let mut trace = false;
     let mut paths: Vec<&str> = Vec::new();
-    for a in &args {
-        match a.as_str() {
+    for arg in args {
+        match arg.as_str() {
             "--trace" => trace = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
             "--version" | "-V" => {
-                println!("conlang {}", env!("CARGO_PKG_VERSION"));
+                println!("tshiatun {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
-            other if other.starts_with('-') => {
-                eprintln!("unknown option: {other}\n{USAGE}");
+            option if option.starts_with('-') => {
+                eprintln!("error: unknown option: {option}\n{USAGE}");
                 return ExitCode::from(2);
             }
-            other => paths.push(other),
+            path => paths.push(path),
         }
     }
     let [rules_path, words_path] = paths.as_slice() else {
@@ -43,24 +50,24 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let src = match std::fs::read_to_string(rules_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read {rules_path}: {e}");
+    let source = match std::fs::read_to_string(rules_path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("error: cannot read {rules_path}: {error}");
             return ExitCode::FAILURE;
         }
     };
     let words = match std::fs::read_to_string(words_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read {words_path}: {e}");
+        Ok(words) => words,
+        Err(error) => {
+            eprintln!("error: cannot read {words_path}: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let program = match compile(&src) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
+    let program = match compile(&source) {
+        Ok(program) => program,
+        Err(error) => {
+            eprintln!("error: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -70,65 +77,172 @@ fn main() -> ExitCode {
         if word_text.is_empty() || word_text.starts_with("/*") {
             continue;
         }
-        let w = match build_word(&program, word_text) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("error: {e}");
+        let word = match build_word(&program, word_text) {
+            Ok(word) => word,
+            Err(error) => {
+                eprintln!("error: {error}");
                 return ExitCode::FAILURE;
             }
         };
         if trace {
             println!("*{word_text}");
-            println!("  {:<14} {}", "input", render_trace(&program, &w));
+            println!("  {:<14} {}", "input", render_trace(&program, &word));
         }
-        let steps = match run_program(&program, w) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: {e}");
+        let steps = match run_program(&program, word) {
+            Ok(steps) => steps,
+            Err(error) => {
+                eprintln!("error: {error}");
                 return ExitCode::FAILURE;
             }
         };
-        let last = steps.last().map(|s| s.word.clone()).unwrap_or_default();
+        let last = steps
+            .last()
+            .map(|step| step.word.clone())
+            .unwrap_or_default();
         if trace {
-            for s in &steps {
-                let issues = if s.issues.is_empty() {
+            for step in &steps {
+                let issues = if step.issues.is_empty() {
                     String::new()
                 } else {
-                    format!("   [{} issue(s)]", s.issues.len())
+                    format!("   [{} issue(s)]", step.issues.len())
                 };
-                println!("  {:<14} {}{}", s.rule, render_trace(&program, &s.word), issues);
+                println!(
+                    "  {:<14} {}{}",
+                    step.rule,
+                    render_trace(&program, &step.word),
+                    issues
+                );
             }
         }
-        // 詞表′:Spell-out 宣告過 → 表層;否則末狀態骨架(緊排)
-        let out = match surface(&program, &last) {
-            Some(Ok(sf)) => sf.replace(' ', ""),
-            Some(Err(e)) => {
-                eprintln!("error: spell-out: {e}");
+        let output = match surface(&program, &last) {
+            Some(Ok(surface)) => surface.replace(' ', ""),
+            Some(Err(error)) => {
+                eprintln!("error: spell-out: {error}");
                 return ExitCode::FAILURE;
             }
             None => last
                 .skeleton
                 .iter()
-                .filter_map(|s| program.env.syms.resolve(s.sym))
+                .filter_map(|segment| program.env.syms.resolve(segment.sym))
                 .collect(),
         };
         if trace {
-            println!("  {:<14} {out}\n", "⇒");
+            println!("  {:<14} {output}\n", "output");
         } else {
-            println!("{out}");
+            println!("{output}");
         }
     }
     ExitCode::SUCCESS
 }
 
-fn render_trace(p: &Program, w: &tshiatun_core::repr::word::Word) -> String {
-    let mut s = notation::render_skeleton(w, &p.env.syms);
-    for t in &w.melodies {
-        let tier = notation::render_tier(t, &p.env.vals);
-        if !tier.is_empty() {
-            s.push_str("  |  ");
-            s.push_str(&tier);
+fn convert_command(args: &[String]) -> ExitCode {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if !args.first().is_some_and(|arg| arg == "lexurgy") {
+        eprintln!("error: expected `convert lexurgy`\n{USAGE}");
+        return ExitCode::from(2);
+    }
+
+    let mut strict = false;
+    let mut output_path: Option<&str> = None;
+    let mut input_path: Option<&str> = None;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--strict" => strict = true,
+            "--output" | "-o" => {
+                index += 1;
+                let Some(path) = args.get(index) else {
+                    eprintln!("error: --output requires a path\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                output_path = Some(path);
+            }
+            option if option.starts_with('-') => {
+                eprintln!("error: unknown conversion option: {option}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            path if input_path.is_none() => input_path = Some(path),
+            path => {
+                eprintln!("error: unexpected path: {path}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let Some(input_path) = input_path else {
+        eprintln!("error: missing input .lsc path\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let source = match std::fs::read_to_string(input_path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("error: cannot read {input_path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = if strict {
+        ConversionOptions::strict()
+    } else {
+        ConversionOptions::default()
+    };
+    let converted = match convert_lsc(&source, options) {
+        Ok(converted) => converted,
+        Err(error) => {
+            for diagnostic in error.diagnostics {
+                eprintln!(
+                    "{input_path}:{}:{}: error: {}",
+                    diagnostic.span.start.line, diagnostic.span.start.column, diagnostic.message
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    for diagnostic in &converted.diagnostics {
+        let severity = match diagnostic.severity {
+            DiagnosticSeverity::Warning => "warning",
+            DiagnosticSeverity::Error => "error",
+        };
+        eprintln!(
+            "{input_path}:{}:{}: {severity}: {}",
+            diagnostic.span.start.line, diagnostic.span.start.column, diagnostic.message
+        );
+    }
+
+    if let Err(error) = compile(&converted.output) {
+        eprintln!(
+            "error: converted qy does not compile; the Lexurgy construct needs an explicit \
+             compatibility rule: {error}"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(output_path) = output_path {
+        if let Err(error) = std::fs::write(output_path, converted.output) {
+            eprintln!("error: cannot write {output_path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    } else {
+        print!("{}", converted.output);
+    }
+    ExitCode::SUCCESS
+}
+
+fn render_trace(program: &Program, word: &tshiatun_core::repr::word::Word) -> String {
+    let mut output = notation::render_skeleton(word, &program.env.syms);
+    for tier in &word.melodies {
+        let rendered = notation::render_tier(tier, &program.env.vals);
+        if !rendered.is_empty() {
+            output.push_str("  |  ");
+            output.push_str(&rendered);
         }
     }
-    s
+    output
 }

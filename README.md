@@ -10,6 +10,7 @@
 cargo run -p tshiatun-cli --bin tshiatun -- examples/8_1_tonogenesis.qy examples/words.txt
 # pa[H]  pa[L]  …(詞表′,一行一詞)
 tshiatun --trace <rules.qy> <words.txt>   # 逐規則推導表 + spell-out
+tshiatun convert lexurgy rules.lsc -o rules.qy
 ```
 
 ## 特色
@@ -22,7 +23,11 @@ tshiatun --trace <rules.qy> <words.txt>   # 逐規則推導表 + spell-out
   顯式方向。
 - **Scan**:全域位置定址的唯一入口(序數、序列相鄰、第一個 Ø)。
 - **Spell-out 純函數**:contour 查表、衝突檢查、長元音 ː。
+- **Lexurgy 匯入**:`.lsc → .qy` 的 segmental 子集，支援 `αFeature`、`#`、
+  序列量詞、有序 alternatives、排除環境、filter、propagate 與簡單附加符號；
+  stress／syllable／autosegment 與轉寫會以可定位診斷暫緩。
 - 詳細語法速查:`crates/cli/README.md`;完整規格見主專案設計文件。
+- 入門教學:[`tutorial/`](tutorial/README.md)（最小規則、特徵／環境、旋律層與 Lexurgy 匯入）。
 
 ## 驗證
 

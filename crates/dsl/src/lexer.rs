@@ -38,6 +38,8 @@ pub enum Tok {
     Lt,
     #[token(">")]
     Gt,
+    #[token("//")]
+    DoubleSlash,
     #[token("/")]
     Slash,
     #[token("_")]
@@ -68,6 +70,15 @@ pub enum Tok {
     Pipe,
     #[token("*")]
     Star,
+    /// 只由 [`lex_lines`] 依原始 token span 合成；區分 `[cons]*` 與 `[cons] *`。
+    #[token("\0?")]
+    RepeatQuestion,
+    #[token("\0+")]
+    RepeatPlus,
+    #[token("\0*")]
+    RepeatStar,
+    #[token("!")]
+    Bang,
 
     /// 識別字:字母開頭,可含字母/變音/數字/連字號(IPA 友善)。
     /// `Ø` 亦落入此類,由 parser 判為零特徵記號。
@@ -94,21 +105,54 @@ pub fn lex_lines(src: &str) -> Result<Vec<Vec<Tok>>, LexError> {
     let mut lines: Vec<Vec<Tok>> = Vec::new();
     let mut cur: Vec<Tok> = Vec::new();
     let mut lexer = Tok::lexer(&src);
+    let mut previous_end = 0usize;
     while let Some(t) = lexer.next() {
+        let span = lexer.span();
         match t {
             Ok(Tok::Newline) => {
                 if !cur.is_empty() {
                     lines.push(std::mem::take(&mut cur));
                 }
             }
-            Ok(tok) => cur.push(tok),
+            Ok(Tok::RepeatQuestion | Tok::RepeatPlus | Tok::RepeatStar) => {
+                // NUL-prefixed spellings are reserved for the synthetic variants above.
+                return Err(LexError {
+                    at: span.start,
+                    snippet: lexer.slice().to_owned(),
+                });
+            }
+            Ok(tok) => {
+                let follows_term = cur.last().is_some_and(|previous| {
+                    matches!(
+                        previous,
+                        Tok::Ident(_)
+                            | Tok::RBrack
+                            | Tok::RBrace
+                            | Tok::RParen
+                            | Tok::Hash
+                            | Tok::Dot
+                    )
+                });
+                let tok = if follows_term && span.start == previous_end {
+                    match tok {
+                        Tok::Question => Tok::RepeatQuestion,
+                        Tok::Plus => Tok::RepeatPlus,
+                        Tok::Star => Tok::RepeatStar,
+                        other => other,
+                    }
+                } else {
+                    tok
+                };
+                cur.push(tok);
+            }
             Err(()) => {
                 return Err(LexError {
-                    at: lexer.span().start,
+                    at: span.start,
                     snippet: lexer.slice().to_owned(),
                 })
             }
         }
+        previous_end = span.end;
     }
     if !cur.is_empty() {
         lines.push(cur);
@@ -164,5 +208,14 @@ mod tests {
         let two = lex_lines("a\u{0303}\n").unwrap();
         let one = lex_lines("\u{00e3}\n").unwrap();
         assert_eq!(two, one);
+    }
+
+    #[test]
+    fn distinguishes_attached_repeaters_from_spaced_deletion() {
+        let lines = lex_lines("r:\n  [cons]* a+ b? => [vcd] *\n").unwrap();
+        assert!(lines[1].contains(&Tok::RepeatStar));
+        assert!(lines[1].contains(&Tok::RepeatPlus));
+        assert!(lines[1].contains(&Tok::RepeatQuestion));
+        assert_eq!(lines[1].last(), Some(&Tok::Star));
     }
 }

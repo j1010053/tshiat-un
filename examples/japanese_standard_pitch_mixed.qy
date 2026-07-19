@@ -1,0 +1,54 @@
+/* 東京式日語標準腔：deep → surface 的混和測試。
+
+   輸入中的 `á` 是底層 lexical accent 特徵，不是表層重音記號：
+   它先觸發 H 浮游調，接著 H 轉掛到該 mora，最後 `á` 本身還原成 `a`。
+   因此聲調已從詞彙音段特徵遷移至自體段 tone tier。
+
+   `B` 是目前 CLI 的顯式「詞界測試標記」。M0 的 CLI 一行只建立一個
+   Word，尚未載入多 pword phrase；此標記讓下列規則可真正測試跨詞的
+   N + B + k → ŋ + B + k 同化，而不將它誤分析為詞內同化。
+
+   範例 deep input: kaáNBka   (= /kaN/ + /ka/)
+   surface trace:      k a[L] a[H] ŋ B k a[L]
+*/
+
+Feature Type(*cons, vowel, boundary)
+Feature Place(*cor, vel)
+Feature Manner(*stop, nasal)
+Feature Accent(*plain, accent)
+
+Symbol k [vel]
+Symbol a [vowel]
+Symbol á [vowel accent]
+Symbol N [nasal]
+Symbol ŋ [nasal vel]
+Symbol B [boundary]
+
+Class vowel {a, á}
+
+Melody tone {H, L} anchor mora
+
+/* lexical accent feature → floating H → mora association */
+lexical-tone-transfer:
+    insert H floating near mora / [accent] _
+
+dock-lexical-tone:
+    dock tone&floating strategy nearest
+
+/* Accent 已移入 tone tier；表層不保留底層標記。 */
+erase-deep-accent:
+    á => a
+
+/* 跨顯式詞界的日語 moraic nasal 同化。 */
+interword-nasal-assimilation:
+    stage: phrase
+    NBk => ŋBk
+
+/* 未承載 lexical H 的 mora 實現為低調。 */
+default-low:
+    fill tone Ø => L within pword
+
+Spell-out:
+    order tone
+    empty tone => L
+    floating tone => drop

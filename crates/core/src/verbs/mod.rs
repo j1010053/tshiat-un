@@ -23,6 +23,85 @@ use crate::repr::prosody::AnchorRef;
 use crate::repr::word::Word;
 use crate::strategy::{self, Strategy};
 
+/// 序列 matcher 的重複範圍。`max=None` 表示無上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegRepeat {
+    pub min: usize,
+    pub max: Option<usize>,
+}
+
+/// 一個音段 selector。`vars` 中每個 mask 代表 `[αFeature]`：首次命中時綁定，
+/// 後續命中時要求同值。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SegPredicate {
+    pub required: FeatBits,
+    pub forbidden: FeatBits,
+    pub vars: Vec<FeatBits>,
+    pub class: Option<Vec<SymId>>,
+    pub pos: Option<SegPos>,
+}
+
+/// 序列 pattern 的一個 term。`Literal` 對應 Lexurgy 的單一 text element：
+/// 它可一次消耗多個已解析音段，且 repeater 作用於整個 literal。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeqTermKind {
+    Segment(SegPredicate),
+    Literal(Vec<SymId>),
+    Boundary,
+    SylBoundary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqTerm {
+    pub kind: SeqTermKind,
+    pub repeat: SegRepeat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqPattern(pub Vec<SeqTerm>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqEnvBranch {
+    pub pre: Option<SeqPattern>,
+    pub post: Option<SeqPattern>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqEnv {
+    pub positive: Vec<SeqEnvBranch>,
+    pub negative: Vec<SeqEnvBranch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldValue {
+    Constant { mask: FeatBits, value: FeatBits },
+    Variable { mask: FeatBits },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeqOut {
+    Subs(Vec<FieldValue>),
+    Symbol(SymId),
+    /// 一個 Lexurgy literal emitter 解析出的多音段序列。
+    Symbols(Vec<SymId>),
+    Delete,
+}
+
+/// 一個已展開 alternatives 的序列改寫 expression。`order` 由 Vec 順序決定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqRewriteClause {
+    pub input: SeqPattern,
+    pub output: Vec<SeqOut>,
+    pub env: SeqEnv,
+}
+
+/// One source rule expression. Alternatives remain grouped so precedence is
+/// expression → word position → alternative, matching Lexurgy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqRewriteExpression {
+    pub alternatives: Vec<SeqRewriteClause>,
+}
+
 // ── 唯讀導航(沿支配/聯結的條件讀取,D1 純度:只讀不寫)──
 
 fn tier_of<'w>(w: &'w Word, tier: SymId) -> Result<&'w MelodyTier, EngineError> {
@@ -339,6 +418,539 @@ pub fn rewrite(
                     .ok_or(EngineError::NoSymbolForBundle { idx })?;
                 actions.push(Action::SegRewrite { idx, sym, feats });
             }
+        }
+    }
+    Ok(actions)
+}
+
+#[derive(Debug, Clone, Default)]
+struct FeatureBindings(Vec<(FeatBits, FeatBits)>);
+
+impl FeatureBindings {
+    fn match_or_bind(&mut self, mask: FeatBits, value: FeatBits) -> bool {
+        if let Some((_, bound)) = self.0.iter().find(|(m, _)| *m == mask) {
+            *bound == value
+        } else {
+            self.0.push((mask, value));
+            true
+        }
+    }
+
+    fn get(&self, mask: FeatBits) -> Option<FeatBits> {
+        self.0.iter().find(|(m, _)| *m == mask).map(|(_, v)| *v)
+    }
+}
+
+impl SegPredicate {
+    fn matches_with_bindings(
+        &self,
+        w: &Word,
+        idx: usize,
+        bindings: &mut FeatureBindings,
+    ) -> bool {
+        let Some(seg) = w.skeleton.get(idx) else { return false };
+        if !seg.feats.contains(self.required)
+            || !seg.feats.intersect(self.forbidden).is_empty()
+            || self.class.as_ref().is_some_and(|c| !c.contains(&seg.sym))
+            || !match self.pos {
+                None => true,
+                Some(SegPos::Onset) => is_onset(w, idx as u32),
+                Some(SegPos::Coda) => is_coda(w, idx as u32),
+            }
+        {
+            return false;
+        }
+        self.vars
+            .iter()
+            .all(|&mask| bindings.match_or_bind(mask, seg.feats.intersect(mask)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SeqMatch {
+    end: usize,
+    groups: Vec<Vec<usize>>,
+    bindings: FeatureBindings,
+}
+
+fn syllable_boundary_on_axis(w: &Word, axis: &[usize], pos: usize) -> bool {
+    if pos == 0 || pos == axis.len() {
+        return true;
+    }
+    let syl_of = |idx: usize| {
+        w.prosody
+            .syllables
+            .iter()
+            .position(|s| s.contains_idx(idx as u32))
+    };
+    syl_of(axis[pos - 1]) != syl_of(axis[pos])
+}
+
+fn match_term_once(
+    w: &Word,
+    axis: &[usize],
+    term: &SeqTerm,
+    pos: usize,
+    bindings: &FeatureBindings,
+) -> Option<(usize, FeatureBindings, Vec<usize>)> {
+    match &term.kind {
+        SeqTermKind::Boundary => {
+            (pos == 0 || pos == axis.len()).then(|| (pos, bindings.clone(), Vec::new()))
+        }
+        SeqTermKind::SylBoundary => syllable_boundary_on_axis(w, axis, pos)
+            .then(|| (pos, bindings.clone(), Vec::new())),
+        SeqTermKind::Segment(pred) => {
+            let idx = *axis.get(pos)?;
+            let mut next_bindings = bindings.clone();
+            pred.matches_with_bindings(w, idx, &mut next_bindings)
+                .then(|| (pos + 1, next_bindings, vec![idx]))
+        }
+        SeqTermKind::Literal(symbols) => {
+            let end = pos.checked_add(symbols.len())?;
+            let indices = axis.get(pos..end)?;
+            indices
+                .iter()
+                .zip(symbols)
+                .all(|(&idx, &symbol)| w.skeleton[idx].sym == symbol)
+                .then(|| (end, bindings.clone(), indices.to_vec()))
+        }
+    }
+}
+
+const MATCH_STATE_LIMIT: usize = 65_536;
+
+fn charge_match_state(states: &mut usize) -> Result<(), EngineError> {
+    if *states >= MATCH_STATE_LIMIT {
+        Err(EngineError::MatchStateLimit {
+            limit: MATCH_STATE_LIMIT,
+        })
+    } else {
+        *states += 1;
+        Ok(())
+    }
+}
+
+fn collect_pattern_terms(
+    w: &Word,
+    axis: &[usize],
+    pattern: &SeqPattern,
+    term_idx: usize,
+    pos: usize,
+    bindings: FeatureBindings,
+    groups: Vec<Vec<usize>>,
+    states: &mut usize,
+    results: &mut Vec<SeqMatch>,
+) -> Result<(), EngineError> {
+    charge_match_state(states)?;
+    if term_idx == pattern.0.len() {
+        results.push(SeqMatch {
+            end: pos,
+            groups,
+            bindings,
+        });
+        return Ok(());
+    }
+    let term = &pattern.0[term_idx];
+    let remaining = axis.len().saturating_sub(pos);
+    let capacity = match &term.kind {
+        SeqTermKind::Segment(_) => remaining,
+        SeqTermKind::Literal(symbols) if !symbols.is_empty() => remaining / symbols.len(),
+        SeqTermKind::Literal(_) => 0,
+        _ => 1,
+    };
+    let configured_max = term.repeat.max.unwrap_or(capacity);
+    let max = configured_max.min(capacity);
+    if max < term.repeat.min {
+        return Ok(());
+    }
+
+    // Lexurgy 的 repeater 是 greedy，但其餘序列失敗時必須回溯。
+    for count in (term.repeat.min..=max).rev() {
+        let mut at = pos;
+        let mut next_bindings = bindings.clone();
+        let mut matched = Vec::new();
+        let mut ok = true;
+        for _ in 0..count {
+            let Some((next, b, indices)) = match_term_once(w, axis, term, at, &next_bindings) else {
+                ok = false;
+                break;
+            };
+            // 零寬 term 不可被重複，避免無限匹配。
+            if next == at && count > 1 {
+                ok = false;
+                break;
+            }
+            at = next;
+            next_bindings = b;
+            matched.extend(indices);
+        }
+        if !ok {
+            continue;
+        }
+        let mut next_groups = groups.clone();
+        next_groups.push(matched);
+        collect_pattern_terms(
+            w,
+            axis,
+            pattern,
+            term_idx + 1,
+            at,
+            next_bindings,
+            next_groups,
+            states,
+            results,
+        )?;
+    }
+    Ok(())
+}
+
+fn match_pattern(
+    w: &Word,
+    axis: &[usize],
+    pattern: &SeqPattern,
+    start: usize,
+    bindings: FeatureBindings,
+) -> Result<Vec<SeqMatch>, EngineError> {
+    let mut states = 0;
+    let mut results = Vec::new();
+    collect_pattern_terms(
+        w,
+        axis,
+        pattern,
+        0,
+        start,
+        bindings,
+        Vec::new(),
+        &mut states,
+        &mut results,
+    )?;
+    Ok(results)
+}
+
+fn match_term_once_backward(
+    w: &Word,
+    axis: &[usize],
+    term: &SeqTerm,
+    pos: usize,
+    bindings: &FeatureBindings,
+) -> Option<(usize, FeatureBindings)> {
+    match &term.kind {
+        SeqTermKind::Boundary => {
+            (pos == 0 || pos == axis.len()).then(|| (pos, bindings.clone()))
+        }
+        SeqTermKind::SylBoundary => {
+            syllable_boundary_on_axis(w, axis, pos).then(|| (pos, bindings.clone()))
+        }
+        SeqTermKind::Segment(pred) => {
+            let previous = pos.checked_sub(1)?;
+            let idx = *axis.get(previous)?;
+            let mut next_bindings = bindings.clone();
+            pred.matches_with_bindings(w, idx, &mut next_bindings)
+                .then_some((previous, next_bindings))
+        }
+        SeqTermKind::Literal(symbols) => {
+            let start = pos.checked_sub(symbols.len())?;
+            let indices = axis.get(start..pos)?;
+            indices
+                .iter()
+                .zip(symbols)
+                .all(|(&idx, &symbol)| w.skeleton[idx].sym == symbol)
+                .then(|| (start, bindings.clone()))
+        }
+    }
+}
+
+fn collect_pattern_terms_backward(
+    w: &Word,
+    axis: &[usize],
+    pattern: &SeqPattern,
+    term_count: usize,
+    pos: usize,
+    bindings: FeatureBindings,
+    states: &mut usize,
+    results: &mut Vec<FeatureBindings>,
+) -> Result<(), EngineError> {
+    charge_match_state(states)?;
+    if term_count == 0 {
+        results.push(bindings);
+        return Ok(());
+    }
+    let term = &pattern.0[term_count - 1];
+    let capacity = match &term.kind {
+        SeqTermKind::Segment(_) => pos,
+        SeqTermKind::Literal(symbols) if !symbols.is_empty() => pos / symbols.len(),
+        SeqTermKind::Literal(_) => 0,
+        _ => 1,
+    };
+    let configured_max = term.repeat.max.unwrap_or(capacity);
+    let max = configured_max.min(capacity);
+    if max < term.repeat.min {
+        return Ok(());
+    }
+
+    for count in (term.repeat.min..=max).rev() {
+        let mut at = pos;
+        let mut next_bindings = bindings.clone();
+        let mut ok = true;
+        for _ in 0..count {
+            let Some((next, updated)) =
+                match_term_once_backward(w, axis, term, at, &next_bindings)
+            else {
+                ok = false;
+                break;
+            };
+            if next == at && count > 1 {
+                ok = false;
+                break;
+            }
+            at = next;
+            next_bindings = updated;
+        }
+        if ok {
+            collect_pattern_terms_backward(
+                w,
+                axis,
+                pattern,
+                term_count - 1,
+                at,
+                next_bindings,
+                states,
+                results,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn match_pattern_ending(
+    w: &Word,
+    axis: &[usize],
+    pattern: &SeqPattern,
+    end: usize,
+    bindings: FeatureBindings,
+) -> Result<Vec<FeatureBindings>, EngineError> {
+    let mut states = 0;
+    let mut results = Vec::new();
+    collect_pattern_terms_backward(
+        w,
+        axis,
+        pattern,
+        pattern.0.len(),
+        end,
+        bindings,
+        &mut states,
+        &mut results,
+    )?;
+    Ok(results)
+}
+
+fn env_branch_matches(
+    w: &Word,
+    axis: &[usize],
+    branch: &SeqEnvBranch,
+    start: usize,
+    end: usize,
+    bindings: FeatureBindings,
+) -> Result<Option<FeatureBindings>, EngineError> {
+    let pre_bindings = match &branch.pre {
+        None => vec![bindings],
+        Some(pre) => match_pattern_ending(w, axis, pre, start, bindings)?,
+    };
+    for bindings in pre_bindings {
+        match &branch.post {
+            None => return Ok(Some(bindings)),
+            Some(post) => {
+                if let Some(matched) = match_pattern(w, axis, post, end, bindings)?.into_iter().next()
+                {
+                    return Ok(Some(matched.bindings));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn environment_matches(
+    w: &Word,
+    axis: &[usize],
+    env: &SeqEnv,
+    start: usize,
+    end: usize,
+    bindings: FeatureBindings,
+) -> Result<Option<FeatureBindings>, EngineError> {
+    let positive = if env.positive.is_empty() {
+        Some(bindings)
+    } else {
+        let mut found = None;
+        for branch in &env.positive {
+            if let Some(bindings) =
+                env_branch_matches(w, axis, branch, start, end, bindings.clone())?
+            {
+                found = Some(bindings);
+                break;
+            }
+        }
+        found
+    };
+    let Some(positive) = positive else {
+        return Ok(None);
+    };
+    for branch in &env.negative {
+        if env_branch_matches(w, axis, branch, start, end, positive.clone())?.is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(positive))
+}
+
+#[derive(Debug, Clone)]
+struct RewriteCandidate<'a> {
+    groups: Vec<Vec<usize>>,
+    bindings: FeatureBindings,
+    output: &'a [SeqOut],
+    claimed: Vec<usize>,
+}
+
+fn candidate_actions(
+    w: &Word,
+    inv: &Inventory,
+    candidate: &RewriteCandidate<'_>,
+) -> Result<Vec<Action>, EngineError> {
+    let mut actions = Vec::new();
+    for (group, out) in candidate.groups.iter().zip(candidate.output) {
+        match out {
+            SeqOut::Delete => {
+                actions.extend(group.iter().copied().map(|idx| Action::SegDelete { idx }));
+            }
+            SeqOut::Symbol(sym) => {
+                let feats = inv.feats_of(*sym).unwrap_or_default();
+                if let Some((&first, rest)) = group.split_first() {
+                    actions.push(Action::SegRewrite { idx: first, sym: *sym, feats });
+                    // literal output applied to a repeated input collapses it to one segment.
+                    actions.extend(rest.iter().copied().map(|idx| Action::SegDelete { idx }));
+                }
+            }
+            SeqOut::Symbols(symbols) => {
+                if group.is_empty() {
+                    // Conditional output paired with a zero-occurrence optional target.
+                    continue;
+                }
+                if symbols.len() > group.len() {
+                    return Err(EngineError::SegmentalExpansionUnsupported {
+                        idx: group[0],
+                        matched: group.len(),
+                        output: symbols.len(),
+                    });
+                }
+                for (&idx, &sym) in group.iter().zip(symbols) {
+                    let feats = inv.feats_of(sym).unwrap_or_default();
+                    actions.push(Action::SegRewrite { idx, sym, feats });
+                }
+                actions.extend(
+                    group[symbols.len()..]
+                        .iter()
+                        .copied()
+                        .map(|idx| Action::SegDelete { idx }),
+                );
+            }
+            SeqOut::Subs(fields) => {
+                for &idx in group {
+                    let mut feats = w.skeleton[idx].feats;
+                    for field in fields {
+                        match *field {
+                            FieldValue::Constant { mask, value } => {
+                                feats = feats.set_field(mask, value)
+                            }
+                            FieldValue::Variable { mask } => {
+                                let value = candidate
+                                    .bindings
+                                    .get(mask)
+                                    .ok_or(EngineError::UnboundFeatureVariable { idx })?;
+                                feats = feats.set_field(mask, value);
+                            }
+                        }
+                    }
+                    let sym = if feats == w.skeleton[idx].feats {
+                        w.skeleton[idx].sym
+                    } else {
+                        inv.sym_for(feats)
+                            .ok_or(EngineError::NoSymbolForBundle { idx })?
+                    };
+                    actions.push(Action::SegRewrite { idx, sym, feats });
+                }
+            }
+        }
+    }
+    Ok(actions)
+}
+
+/// Lexurgy-compatible 序列改寫子集：固定／重複 pattern、正負環境、α 特徵綁定、
+/// rule filter，以及同規則 expression precedence。所有 match 都讀同一凍結快照。
+pub fn rewrite_sequence(
+    w: &Word,
+    inv: &Inventory,
+    expressions: &[SeqRewriteExpression],
+    filter: Option<&SegPredicate>,
+) -> Result<Vec<Action>, EngineError> {
+    let axis: Vec<usize> = (0..w.skeleton.len())
+        .filter(|&idx| {
+            filter.is_none_or(|pred| {
+                pred.matches_with_bindings(w, idx, &mut FeatureBindings::default())
+            })
+        })
+        .collect();
+
+    let mut candidates = Vec::new();
+    for expression in expressions {
+        for start in 0..=axis.len() {
+            for clause in &expression.alternatives {
+                let matches = match_pattern(
+                    w,
+                    &axis,
+                    &clause.input,
+                    start,
+                    FeatureBindings::default(),
+                )?;
+                for matched in matches {
+                    if matched.end == start || matched.groups.len() != clause.output.len() {
+                        continue;
+                    }
+                    let Some(bindings) = environment_matches(
+                        w,
+                        &axis,
+                        &clause.env,
+                        start,
+                        matched.end,
+                        matched.bindings,
+                    )? else {
+                        continue;
+                    };
+                    let mut claimed: Vec<usize> =
+                        matched.groups.iter().flatten().copied().collect();
+                    claimed.sort_unstable();
+                    claimed.dedup();
+                    candidates.push(RewriteCandidate {
+                        groups: matched.groups,
+                        bindings,
+                        output: &clause.output,
+                        claimed,
+                    });
+                }
+            }
+        }
+    }
+
+    // candidates 已按 expression 順序、再按詞內起點排序。較早 expression 的 claim
+    // 會吃掉重疊者；先裁決再 materialize，避免被遮蔽的錯誤 RHS 提前報錯。
+    let mut claimed = vec![false; w.skeleton.len()];
+    let mut actions = Vec::new();
+    for candidate in candidates {
+        if candidate.claimed.iter().any(|&idx| claimed[idx]) {
+            continue;
+        }
+        actions.extend(candidate_actions(w, inv, &candidate)?);
+        for idx in candidate.claimed {
+            claimed[idx] = true;
         }
     }
     Ok(actions)

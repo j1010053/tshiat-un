@@ -14,7 +14,11 @@ use tshiatun_core::scan::{Enumerate, ScanDir, TickSel};
 use tshiatun_core::spellout::{FloatingPolicy, SpelloutSpec};
 use tshiatun_core::repr::Env;
 use tshiatun_core::strategy::{Pick, Strategy, TieBreak};
-use tshiatun_core::verbs::{Domain, InsertProbe, OnConflict, SegEnv, SegMatch, SegOut, SegPat, SegPos, Ward};
+use tshiatun_core::verbs::{
+    Domain, FieldValue, InsertProbe, OnConflict, SegPredicate, SegRepeat, SegPos,
+    SeqEnv, SeqEnvBranch, SeqOut, SeqPattern, SeqRewriteClause, SeqRewriteExpression, SeqTerm,
+    SeqTermKind, Ward,
+};
 
 use crate::ast::*;
 
@@ -66,10 +70,9 @@ pub enum LoweredStmt {
         class: Vec<SymId>,
         ward: Ward,
     },
-    Rewrite {
-        m: SegMatch,
-        out: SegOut,
-        env: SegEnv,
+    SequenceRewrite {
+        expressions: Vec<SeqRewriteExpression>,
+        filter: Option<SegPredicate>,
     },
     ScanAssoc {
         tier: SymId,
@@ -94,6 +97,7 @@ pub enum LoweredStmt {
 pub struct LoweredRule {
     pub name: String,
     pub stage: Stage,
+    pub propagate: bool,
     pub stmts: Vec<LoweredStmt>,
 }
 
@@ -175,6 +179,362 @@ struct FeatNames {
     atoms: HashMap<String, FeatBits>,
     /// 值名 → 所屬特徵的欄位遮罩
     masks: HashMap<String, FeatBits>,
+    /// 特徵名（`Place`）→ 欄位遮罩，供 `[αPlace]` 使用。
+    fields: HashMap<String, FeatBits>,
+    /// 每個欄位的 `*default` 值。
+    defaults: HashMap<String, FeatBits>,
+}
+
+fn literal(env: &Env, name: &str) -> Option<SymId> {
+    (0..env.syms.len() as u32)
+        .map(SymId)
+        .find(|&s| env.syms.resolve(s) == Some(name) && env.inv.feats_of(s).is_some())
+}
+
+fn longest_literal_symbol(env: &Env, text: &str) -> Option<(SymId, usize)> {
+    (0..env.syms.len() as u32)
+        .map(SymId)
+        .filter_map(|symbol| {
+            let name = env.syms.resolve(symbol)?;
+            (env.inv.feats_of(symbol).is_some() && text.starts_with(name))
+                .then_some((symbol, name.len()))
+        })
+        .max_by_key(|(_, len)| *len)
+}
+
+/// Parse a Lexurgy literal with the same declared-symbol-first, greedy strategy used
+/// for input words. Unknown Unicode scalars are registered separately before lowering.
+fn literal_sequence(env: &Env, text: &str) -> Option<Vec<SymId>> {
+    let mut result = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (symbol, len) = longest_literal_symbol(env, rest)?;
+        result.push(symbol);
+        rest = &rest[len..];
+    }
+    Some(result)
+}
+
+fn register_opaque_literal_parts(env: &mut Env, text: &str, features: FeatBits) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some((_, len)) = longest_literal_symbol(env, rest) {
+            rest = &rest[len..];
+            continue;
+        }
+        let ch = rest
+            .chars()
+            .next()
+            .expect("nonempty literal has a Unicode scalar");
+        let len = ch.len_utf8();
+        let symbol = env.syms.intern(&rest[..len]);
+        if env.inv.feats_of(symbol).is_none() {
+            env.inv.register(symbol, features);
+        }
+        rest = &rest[len..];
+    }
+}
+
+fn lower_predicate(
+    env: &Env,
+    names: &FeatNames,
+    classes: &HashMap<String, Vec<SymId>>,
+    selector: &Selector,
+    rule: &str,
+) -> Result<SegPredicate, LowerError> {
+    let unsupported = |what: String| LowerError::Unsupported {
+        rule: rule.to_owned(),
+        what,
+    };
+    let mut pred = SegPredicate::default();
+    for element in &selector.0 {
+        match element {
+            Element::Matrix(atoms) => {
+                for raw in atoms {
+                    if let Some(field) = raw.strip_prefix('α') {
+                        let mask = *names
+                            .fields
+                            .get(field)
+                            .ok_or_else(|| LowerError::UnknownName(field.to_owned()))?;
+                        pred.vars.push(mask);
+                        continue;
+                    }
+                    let (negated, name) = raw
+                        .strip_prefix('!')
+                        .map(|n| (true, n))
+                        .unwrap_or((false, raw.as_str()));
+                    let bits = *names
+                        .atoms
+                        .get(name)
+                        .ok_or_else(|| LowerError::UnknownName(name.to_owned()))?;
+                    if negated {
+                        pred.forbidden = pred.forbidden.union(bits);
+                    } else {
+                        pred.required = pred.required.union(bits);
+                    }
+                }
+            }
+            Element::Named(name) if name == "onset" => pred.pos = Some(SegPos::Onset),
+            Element::Named(name) if name == "coda" => pred.pos = Some(SegPos::Coda),
+            Element::ClassRef(name) if name == "onset" => pred.pos = Some(SegPos::Onset),
+            Element::ClassRef(name) if name == "coda" => pred.pos = Some(SegPos::Coda),
+            Element::Named(name) if literal(env, name).is_some() => {
+                let value = vec![literal(env, name).expect("checked above")];
+                pred.class = Some(match pred.class.take() {
+                    None => value,
+                    Some(prev) => prev.into_iter().filter(|s| value.contains(s)).collect(),
+                });
+            }
+            Element::ClassRef(name) => {
+                let value = classes
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| LowerError::UnknownName(name.clone()))?;
+                pred.class = Some(match pred.class.take() {
+                    None => value,
+                    Some(prev) => prev.into_iter().filter(|s| value.contains(s)).collect(),
+                });
+            }
+            other => return Err(unsupported(format!("segment selector {other:?}"))),
+        }
+    }
+    Ok(pred)
+}
+
+fn lower_seq_pattern(
+    env: &Env,
+    names: &FeatNames,
+    classes: &HashMap<String, Vec<SymId>>,
+    pattern: &Pattern,
+    rule: &str,
+) -> Result<SeqPattern, LowerError> {
+    let mut result = Vec::new();
+    for term in &pattern.0 {
+        let repeat = SegRepeat {
+            min: term.repeat.min,
+            max: term.repeat.max,
+        };
+        let kind = match term.selector.0.as_slice() {
+            [Element::Boundary] => SeqTermKind::Boundary,
+            [Element::SylBoundary] => SeqTermKind::SylBoundary,
+            [Element::Named(name)] if name != "onset" && name != "coda" => {
+                let symbols = literal_sequence(env, name)
+                    .ok_or_else(|| LowerError::UnknownName(name.clone()))?;
+                if symbols.len() > 1 {
+                    SeqTermKind::Literal(symbols)
+                } else {
+                    SeqTermKind::Segment(lower_predicate(
+                        env,
+                        names,
+                        classes,
+                        &term.selector,
+                        rule,
+                    )?)
+                }
+            }
+            _ => SeqTermKind::Segment(lower_predicate(
+                env,
+                names,
+                classes,
+                &term.selector,
+                rule,
+            )?),
+        };
+        if !matches!(kind, SeqTermKind::Segment(_) | SeqTermKind::Literal(_))
+            && repeat != (SegRepeat { min: 1, max: Some(1) })
+        {
+            return Err(LowerError::Unsupported {
+                rule: rule.to_owned(),
+                what: "repeated zero-width boundary".to_owned(),
+            });
+        }
+        result.push(SeqTerm { kind, repeat });
+    }
+    Ok(SeqPattern(result))
+}
+
+fn lower_seq_output(
+    env: &Env,
+    names: &FeatNames,
+    pattern: &Pattern,
+    rule: &str,
+) -> Result<Vec<SeqOut>, LowerError> {
+    let mut result = Vec::new();
+    for term in &pattern.0 {
+        if term.repeat != Repeat::ONE {
+            return Err(LowerError::Unsupported {
+                rule: rule.to_owned(),
+                what: "repeater on rewrite output".to_owned(),
+            });
+        }
+        let out = match term.selector.0.as_slice() {
+            [Element::Star] => SeqOut::Delete,
+            [Element::Named(name)] => match literal_sequence(env, name) {
+                Some(symbols) if symbols.len() == 1 => SeqOut::Symbol(symbols[0]),
+                Some(symbols) => SeqOut::Symbols(symbols),
+                None => {
+                    return Err(LowerError::UnknownName(name.clone()));
+                }
+            },
+            [Element::Matrix(atoms)] => {
+                let mut fields = Vec::new();
+                for raw in atoms {
+                    if let Some(field) = raw.strip_prefix('α') {
+                        let mask = *names
+                            .fields
+                            .get(field)
+                            .ok_or_else(|| LowerError::UnknownName(field.to_owned()))?;
+                        fields.push(FieldValue::Variable { mask });
+                    } else if raw.starts_with('!') {
+                        return Err(LowerError::Unsupported {
+                            rule: rule.to_owned(),
+                            what: format!("negative output feature {raw:?}"),
+                        });
+                    } else {
+                        let value = *names
+                            .atoms
+                            .get(raw)
+                            .ok_or_else(|| LowerError::UnknownName(raw.clone()))?;
+                        let mask = *names.masks.get(raw).unwrap_or(&value);
+                        fields.push(FieldValue::Constant { mask, value });
+                    }
+                }
+                SeqOut::Subs(fields)
+            }
+            other => {
+                return Err(LowerError::Unsupported {
+                    rule: rule.to_owned(),
+                    what: format!("rewrite output {other:?}"),
+                })
+            }
+        };
+        result.push(out);
+    }
+    Ok(result)
+}
+
+fn validate_literal_output_capacity(
+    input: &SeqPattern,
+    output: &[SeqOut],
+    rule: &str,
+) -> Result<(), LowerError> {
+    for (term, out) in input.0.iter().zip(output) {
+        let emitted = match out {
+            SeqOut::Symbol(_) => 1,
+            SeqOut::Symbols(symbols) => symbols.len(),
+            SeqOut::Subs(_) | SeqOut::Delete => continue,
+        };
+        let width = match &term.kind {
+            SeqTermKind::Segment(_) => 1,
+            SeqTermKind::Literal(symbols) => symbols.len(),
+            SeqTermKind::Boundary | SeqTermKind::SylBoundary => 0,
+        };
+        // A zero-occurrence optional match emits nothing. For every nonempty match,
+        // at least max(min, 1) repetitions are present.
+        let available = width.saturating_mul(term.repeat.min.max(1));
+        if emitted > available {
+            return Err(LowerError::Unsupported {
+                rule: rule.to_owned(),
+                what: format!(
+                    "literal output expansion from at least {available} to {emitted} segments"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn lower_seq_env(
+    env: &Env,
+    names: &FeatNames,
+    classes: &HashMap<String, Vec<SymId>>,
+    source: Option<&RuleEnv>,
+    rule: &str,
+) -> Result<SeqEnv, LowerError> {
+    let lower_branch = |branch: &EnvBranch| -> Result<SeqEnvBranch, LowerError> {
+        let peripheral_pre = branch
+            .pre
+            .as_ref()
+            .and_then(|pattern| pattern.0.first())
+            .is_some_and(|term| term.repeat != Repeat::ONE);
+        let peripheral_post = branch
+            .post
+            .as_ref()
+            .and_then(|pattern| pattern.0.last())
+            .is_some_and(|term| term.repeat != Repeat::ONE);
+        if peripheral_pre || peripheral_post {
+            return Err(LowerError::Unsupported {
+                rule: rule.to_owned(),
+                what: "variable repeater at the outer edge of an environment".to_owned(),
+            });
+        }
+        Ok(SeqEnvBranch {
+            pre: branch
+                .pre
+                .as_ref()
+                .map(|p| lower_seq_pattern(env, names, classes, p, rule))
+                .transpose()?,
+            post: branch
+                .post
+                .as_ref()
+                .map(|p| lower_seq_pattern(env, names, classes, p, rule))
+                .transpose()?,
+        })
+    };
+    match source {
+        None => Ok(SeqEnv::default()),
+        Some(source) => Ok(SeqEnv {
+            positive: source
+                .positive
+                .iter()
+                .map(|branch| lower_branch(branch))
+                .collect::<Result<_, _>>()?,
+            negative: source
+                .negative
+                .iter()
+                .map(|branch| lower_branch(branch))
+                .collect::<Result<_, _>>()?,
+        }),
+    }
+}
+
+fn single_selector(pattern: &PatternAlternatives) -> Option<&Selector> {
+    let [alternative] = pattern.0.as_slice() else { return None };
+    let [term] = alternative.0.as_slice() else { return None };
+    (term.repeat == Repeat::ONE).then_some(&term.selector)
+}
+
+fn collect_pattern_literals(pattern: &Pattern, names: &mut Vec<String>) {
+    for term in &pattern.0 {
+        for element in &term.selector.0 {
+            if let Element::Named(name) = element {
+                if name != "onset" && name != "coda" && !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+}
+
+fn collect_alternative_literals(pattern: &PatternAlternatives, names: &mut Vec<String>) {
+    for alternative in &pattern.0 {
+        collect_pattern_literals(alternative, names);
+    }
+}
+
+fn collect_environment_literals(environment: &RuleEnv, names: &mut Vec<String>) {
+    for branch in environment
+        .positive
+        .iter()
+        .chain(environment.negative.iter())
+    {
+        if let Some(pattern) = &branch.pre {
+            collect_pattern_literals(pattern, names);
+        }
+        if let Some(pattern) = &branch.post {
+            collect_pattern_literals(pattern, names);
+        }
+    }
 }
 
 pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
@@ -182,6 +542,8 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     let mut names = FeatNames {
         atoms: HashMap::new(),
         masks: HashMap::new(),
+        fields: HashMap::new(),
+        defaults: HashMap::new(),
     };
     let mut tiers: Vec<MelodyTier> = Vec::new();
     let mut classes: HashMap<String, Vec<SymId>> = HashMap::new();
@@ -190,40 +552,51 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     for d in &file.decls {
         match d {
             Decl::Feature { name, values } => {
-                for v in values {
+                for raw in values {
+                    let v = raw.strip_prefix('*').unwrap_or(raw);
                     let (feat, val) = match v.strip_prefix(['+', '-']) {
                         // `+voice`/`-voice`:特徵名 = 去號誌,值 = 號誌
                         Some(base) => (base.to_owned(), v[..1].to_owned()),
-                        None => (name.clone(), v.clone()),
+                        None => (name.clone(), v.to_owned()),
                     };
                     let bit = env
                         .feats
                         .register(&feat, &val)
-                        .map_err(|_| LowerError::FeatureSpace(v.clone()))?;
+                        .map_err(|_| LowerError::FeatureSpace(v.to_owned()))?;
                     let mut fb = FeatBits::EMPTY;
                     fb.insert(bit);
-                    names.atoms.insert(v.clone(), fb);
+                    names.atoms.insert(v.to_owned(), fb);
                 }
                 // 欄位遮罩註冊完值後才完整,回填
-                for v in values {
+                for raw in values {
+                    let v = raw.strip_prefix('*').unwrap_or(raw);
                     let feat = v
                         .strip_prefix(['+', '-'])
                         .map(str::to_owned)
                         .unwrap_or_else(|| name.clone());
                     let mask = env.feats.mask_of(&feat).unwrap_or(FeatBits::EMPTY);
-                    names.masks.insert(v.clone(), mask);
+                    names.masks.insert(v.to_owned(), mask);
+                    names.fields.insert(feat.clone(), mask);
+                    if raw.starts_with('*') {
+                        let value = *names.atoms.get(v).expect("feature atom registered above");
+                        names.defaults.insert(feat, value);
+                    }
                 }
             }
             Decl::Symbol { name, atoms } => {
                 let sym = env.syms.intern(name);
-                let mut fb = FeatBits::EMPTY;
+                let mut fb = names
+                    .defaults
+                    .values()
+                    .copied()
+                    .fold(FeatBits::EMPTY, FeatBits::union);
                 for a in atoms {
-                    fb = fb.union(
-                        *names
-                            .atoms
-                            .get(a)
-                            .ok_or_else(|| LowerError::UnknownName(a.clone()))?,
-                    );
+                    let bits = *names
+                        .atoms
+                        .get(a)
+                        .ok_or_else(|| LowerError::UnknownName(a.clone()))?;
+                    let mask = *names.masks.get(a).unwrap_or(&bits);
+                    fb = fb.set_field(mask, bits);
                 }
                 env.inv.register(sym, fb);
             }
@@ -250,6 +623,57 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                     .or_else(|| env.domains.by_name(anchor))
                     .ok_or_else(|| LowerError::BadAnchor(anchor.clone()))?;
                 tiers.push(MelodyTier::new(tname, lvl, vals));
+            }
+        }
+    }
+
+    // Lexurgy permits literal symbols without an explicit `Symbol` declaration. Register
+    // those as opaque segments with feature defaults, after explicit symbols so they never
+    // steal feature-bundle precedence. This is intentionally limited to segmental rules;
+    // named values inside Scan blocks belong to melody tiers instead.
+    let default_features = names
+        .defaults
+        .values()
+        .copied()
+        .fold(FeatBits::EMPTY, FeatBits::union);
+    for class in classes.values() {
+        for &symbol in class {
+            if env.inv.feats_of(symbol).is_none() {
+                env.inv.register(symbol, default_features);
+            }
+        }
+    }
+    let mut opaque_literals = Vec::new();
+    for rule in file.rules.iter().filter(|rule| rule.scan.is_none()) {
+        for statement in &rule.stmts {
+            if let Stmt::Rewrite {
+                from,
+                to,
+                env: environment,
+            } = statement
+            {
+                collect_alternative_literals(from, &mut opaque_literals);
+                collect_alternative_literals(to, &mut opaque_literals);
+                if let Some(environment) = environment {
+                    collect_environment_literals(environment, &mut opaque_literals);
+                }
+            }
+        }
+    }
+    for name in opaque_literals {
+        register_opaque_literal_parts(&mut env, &name, default_features);
+    }
+
+    // Lexurgy 通常以 `[vowel]` feature filter 表示元音，不另宣告 `Class vowel`。
+    // 造詞器仍需要 nucleus 集，因此在無顯式 class 時由 inventory 合成。
+    if !classes.contains_key("vowel") {
+        if let Some(&vowel) = names.atoms.get("vowel") {
+            let members = (0..env.syms.len() as u32)
+                .map(SymId)
+                .filter(|&sym| env.inv.feats_of(sym).is_some_and(|f| f.contains(vowel)))
+                .collect::<Vec<_>>();
+            if !members.is_empty() {
+                classes.insert("vowel".to_owned(), members);
             }
         }
     }
@@ -353,8 +777,16 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                                 _ => None,
                             }
                         };
-                        let f = single(from).ok_or_else(|| unsupported("scan rewrite from"))?;
-                        let t2 = single(to).ok_or_else(|| unsupported("scan rewrite to"))?;
+                        let f = single(
+                            single_selector(from)
+                                .ok_or_else(|| unsupported("scan rewrite from"))?,
+                        )
+                        .ok_or_else(|| unsupported("scan rewrite from"))?;
+                        let t2 = single(
+                            single_selector(to)
+                                .ok_or_else(|| unsupported("scan rewrite to"))?,
+                        )
+                        .ok_or_else(|| unsupported("scan rewrite to"))?;
                         let (ft, fv) = find_val(&env, &tiers, &f)
                             .ok_or_else(|| LowerError::UnknownMelodyValue(f.clone()))?;
                         let (_, tv) = find_val(&env, &tiers, &t2)
@@ -364,9 +796,19 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                         }
                         let pre = match e {
                             None => None,
-                            Some(RuleEnv { pre: Some(p), post: None }) => {
-                                let pn =
-                                    single(p).ok_or_else(|| unsupported("scan env form"))?;
+                            Some(RuleEnv { positive, negative })
+                                if negative.is_empty() && positive.len() == 1 => {
+                                let branch = &positive[0];
+                                let p = branch
+                                    .pre
+                                    .as_ref()
+                                    .filter(|_| branch.post.is_none())
+                                    .ok_or_else(|| unsupported("scan env form"))?;
+                                let [term] = p.0.as_slice() else {
+                                    return Err(unsupported("scan env form"));
+                                };
+                                let pn = single(&term.selector)
+                                    .ok_or_else(|| unsupported("scan env form"))?;
                                 Some(
                                     find_val(&env, &tiers, &pn)
                                         .ok_or_else(|| {
@@ -392,6 +834,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                 rules.push(LoweredRule {
                     name: format!("{}#{}", r.name, k + 1),
                     stage: Stage::default(),
+                    propagate: false,
                     stmts: vec![lowered],
                 });
             }
@@ -399,6 +842,12 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
         }
         let mut stage = Stage::default();
         let mut stmts = Vec::new();
+        let mut sequence_expressions = Vec::new();
+        let rule_filter = r
+            .filter
+            .as_ref()
+            .map(|selector| lower_predicate(&env, &names, &classes, selector, &r.name))
+            .transpose()?;
         for s in &r.stmts {
             match s {
                 Stmt::Stage(l) => {
@@ -423,8 +872,21 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                     let mut probe = InsertProbe::AnchorContent;
                     match e {
                         None => {}
-                        Some(RuleEnv { pre: Some(pre), post: None }) => {
-                            for el in &pre.0 {
+                        Some(RuleEnv { positive, negative })
+                            if negative.is_empty() && positive.len() == 1 => {
+                            let branch = &positive[0];
+                            let pre = branch
+                                .pre
+                                .as_ref()
+                                .filter(|_| branch.post.is_none())
+                                .ok_or_else(|| unsupported("insert env shape"))?;
+                            let [term] = pre.0.as_slice() else {
+                                return Err(unsupported("insert env shape"));
+                            };
+                            if term.repeat != Repeat::ONE {
+                                return Err(unsupported("insert env repeater"));
+                            }
+                            for el in &term.selector.0 {
                                 match el {
                                     Element::Named(n) if n == "onset" => {
                                         probe = InsertProbe::Onset
@@ -607,85 +1069,52 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                     return Err(unsupported("associate with ordinal outside Scan block (D16)"))
                 }
                 Stmt::Rewrite { from, to, env: e } => {
-                    // 字面符號查詢(已宣告 Symbol 的名字 → 單元素類)
-                    let lit = |env: &Env, n: &str| -> Option<SymId> {
-                        (0..env.syms.len() as u32)
-                            .map(SymId)
-                            .find(|&s| env.syms.resolve(s) == Some(n) && env.inv.feats_of(s).is_some())
+                    let pairs: Vec<(&Pattern, &Pattern)> = if from.0.len() == to.0.len() {
+                        from.0.iter().zip(&to.0).collect()
+                    } else if to.0.len() == 1 {
+                        from.0.iter().map(|input| (input, &to.0[0])).collect()
+                    } else {
+                        return Err(unsupported("mismatched rewrite alternative counts"));
                     };
-                    let mut m = SegMatch::default();
-                    for el in &from.0 {
-                        match el {
-                            Element::Matrix(atoms) => {
-                                m.feats = m.feats.union(matrix_bits(&names, atoms)?.0)
-                            }
-                            Element::Named(n) if n == "onset" => m.pos = Some(SegPos::Onset),
-                            Element::Named(n) if n == "coda" => m.pos = Some(SegPos::Coda),
-                            Element::Named(n) if lit(&env, n).is_some() => {
-                                m.class = Some(vec![lit(&env, n).unwrap()])
-                            }
-                            Element::ClassRef(c) => {
-                                // 宣告類別優先;未宣告的 @onset/@coda 為內建位置述語
-                                if let Some(members) = classes.get(c) {
-                                    m.class = Some(members.clone());
-                                } else if c == "onset" {
-                                    m.pos = Some(SegPos::Onset);
-                                } else if c == "coda" {
-                                    m.pos = Some(SegPos::Coda);
-                                } else {
-                                    return Err(LowerError::UnknownName(c.clone()));
-                                }
-                            }
-                            other => {
-                                return Err(unsupported(&format!("rewrite match {other:?}")))
-                            }
+                    let seq_env = lower_seq_env(&env, &names, &classes, e.as_ref(), &r.name)?;
+                    let mut alternatives = Vec::new();
+                    for (input, output) in pairs {
+                        let input = lower_seq_pattern(&env, &names, &classes, input, &r.name)?;
+                        let output = lower_seq_output(&env, &names, output, &r.name)?;
+                        if input.0.len() != output.len() {
+                            return Err(unsupported("mismatched rewrite sequence lengths"));
                         }
+                        if rule_filter.is_some()
+                            && input
+                                .0
+                                .iter()
+                                .any(|term| matches!(term.kind, SeqTermKind::Literal(_)))
+                        {
+                            return Err(unsupported(
+                                "multi-segment literal in filtered rule input",
+                            ));
+                        }
+                        validate_literal_output_capacity(&input, &output, &r.name)?;
+                        alternatives.push(SeqRewriteClause {
+                            input,
+                            output,
+                            env: seq_env.clone(),
+                        });
                     }
-                    let out = match to.0.as_slice() {
-                        [Element::Star] => SegOut::Delete,
-                        [Element::Matrix(atoms)] => SegOut::Subs(matrix_bits(&names, atoms)?.1),
-                        [Element::Named(n)] if lit(&env, n).is_some() => {
-                            SegOut::Symbol(lit(&env, n).unwrap())
-                        }
-                        other => return Err(unsupported(&format!("rewrite output {other:?}"))),
-                    };
-                    let seg_pat = |sel: &Selector| -> Result<SegPat, LowerError> {
-                        match sel.0.as_slice() {
-                            [Element::Boundary] => Ok(SegPat::Boundary),
-                            [Element::SylBoundary] => Ok(SegPat::SylBoundary),
-                            [Element::Matrix(atoms)] => {
-                                Ok(SegPat::Feats(matrix_bits(&names, atoms)?.0))
-                            }
-                            [Element::Named(n)] if lit(&env, n).is_some() => {
-                                Ok(SegPat::Class(vec![lit(&env, n).unwrap()]))
-                            }
-                            [Element::ClassRef(c)] => Ok(SegPat::Class(
-                                classes
-                                    .get(c)
-                                    .cloned()
-                                    .ok_or_else(|| LowerError::UnknownName(c.clone()))?,
-                            )),
-                            other => Err(unsupported(&format!("rewrite env {other:?}"))),
-                        }
-                    };
-                    let env_lowered = match e {
-                        None => SegEnv::default(),
-                        Some(RuleEnv { pre, post }) => SegEnv {
-                            pre: pre.as_ref().map(&seg_pat).transpose()?,
-                            post: post.as_ref().map(&seg_pat).transpose()?,
-                        },
-                    };
-                    stmts.push(LoweredStmt::Rewrite {
-                        m,
-                        out,
-                        env: env_lowered,
-                    });
+                    sequence_expressions.push(SeqRewriteExpression { alternatives });
                 }
             }
+        }
+        if !sequence_expressions.is_empty() {
+            stmts.push(LoweredStmt::SequenceRewrite {
+                expressions: sequence_expressions,
+                filter: rule_filter,
+            });
         }
         rules.push(LoweredRule {
             name: r.name.clone(),
             stage,
+            propagate: r.propagate,
             stmts,
         });
     }

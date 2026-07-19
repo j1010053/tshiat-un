@@ -62,11 +62,47 @@ pub enum Element {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector(pub Vec<Element>);
 
-/// 規則環境 `/ pre _ post`(pre/post 各為可省 selector)。
+/// 序列 pattern 的重複範圍。`max=None` 表示無上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeat {
+    pub min: usize,
+    pub max: Option<usize>,
+}
+
+impl Repeat {
+    pub const ONE: Self = Self { min: 1, max: Some(1) };
+    pub const OPTIONAL: Self = Self { min: 0, max: Some(1) };
+    pub const ZERO_OR_MORE: Self = Self { min: 0, max: None };
+    pub const ONE_OR_MORE: Self = Self { min: 1, max: None };
+}
+
+/// pattern 中一個會消耗音段（或斷言邊界）的項目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternTerm {
+    pub selector: Selector,
+    pub repeat: Repeat,
+}
+
+/// 一個 pattern alternative；空白分隔的 term 是序列。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pattern(pub Vec<PatternTerm>);
+
+/// `{a, e}` 這類 alternatives。沒有大括號時只有一個 alternative。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PatternAlternatives(pub Vec<Pattern>);
+
+/// 規則環境的一個分支；左右都是可變長 pattern。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvBranch {
+    pub pre: Option<Pattern>,
+    pub post: Option<Pattern>,
+}
+
+/// 規則環境 `/ positive // negative`；兩側皆可用 `{...}` 列出分支。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleEnv {
-    pub pre: Option<Selector>,
-    pub post: Option<Selector>,
+    pub positive: Vec<EnvBranch>,
+    pub negative: Vec<EnvBranch>,
 }
 
 /// 規則內語句。
@@ -123,8 +159,8 @@ pub enum Stmt {
     },
     /// 音段 rewrite:`<sel> => <sel|*> [/ env]`(貼合 Lexurgy);Scan 塊內同形 = 值改寫
     Rewrite {
-        from: Selector,
-        to: Selector,
+        from: PatternAlternatives,
+        to: PatternAlternatives,
         env: Option<RuleEnv>,
     },
 }
@@ -151,6 +187,10 @@ pub enum OrdinalAst {
 pub struct RuleAst {
     pub name: String,
     pub scan: Option<ScanHead>,
+    /// Lexurgy-compatible rule filter (`rule [vowel]:`)。
+    pub filter: Option<Selector>,
+    /// 反覆套用到固定點；循環會是 error。
+    pub propagate: bool,
     pub stmts: Vec<Stmt>,
 }
 

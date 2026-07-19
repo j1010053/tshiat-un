@@ -65,6 +65,28 @@ pub enum EngineError {
     #[error("no symbol in inventory for rewritten feature bundle at segment {idx}")]
     NoSymbolForBundle { idx: usize },
 
+    /// `propagate` 規則回到已見過的狀態，代表不會收斂。
+    #[error("propagating rule {rule:?} entered a cycle after {steps} step(s)")]
+    PropagationCycle { rule: String, steps: usize },
+
+    #[error("propagating rule {rule:?} exceeded the {limit}-iteration safety limit")]
+    PropagationLimit { rule: String, limit: usize },
+
+    #[error("sequence matcher exceeded its {limit}-state safety budget")]
+    MatchStateLimit { limit: usize },
+
+    #[error("feature variable used on output was never bound at segment {idx}")]
+    UnboundFeatureVariable { idx: usize },
+
+    #[error(
+        "segmental replacement at segment {idx} would expand {matched} matched segment(s) to {output}"
+    )]
+    SegmentalExpansionUnsupported {
+        idx: usize,
+        matched: usize,
+        output: usize,
+    },
+
     /// spell-out 多承載錨點無 contour 對應(D27)。
     #[error("multi-bearing anchor at segment {at} on tier {tier:?} has no contour mapping")]
     ContourUnmapped { tier: SymId, at: usize },

@@ -14,6 +14,7 @@ pub mod ast;
 pub mod build;
 pub mod exec;
 pub mod lexer;
+pub mod lexurgy;
 pub mod lower;
 pub mod parser;
 

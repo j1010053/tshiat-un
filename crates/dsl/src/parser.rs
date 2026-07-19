@@ -13,7 +13,12 @@ use crate::lexer::Tok;
 #[derive(Debug, Clone, PartialEq)]
 enum Line {
     Decl(Decl),
-    RuleHeader(String, Option<Stmt>),
+    RuleHeader {
+        name: String,
+        filter: Option<Selector>,
+        propagate: bool,
+        inline: Option<Stmt>,
+    },
     ScanHeader(ScanHead),
     SpelloutHeader,
     SpelloutEntry(SpelloutEntry),
@@ -57,9 +62,17 @@ fn atom() -> impl Parser<Tok, String, Error = Simple<Tok>> + Clone {
         .map(|(sign, name)| format!("{}{}", sign.unwrap_or(""), name))
 }
 
+/// 矩陣原子另容許 Lexurgy 式否定值 `!glot`。
+fn matrix_atom() -> impl Parser<Tok, String, Error = Simple<Tok>> + Clone {
+    just(Tok::Bang)
+        .or_not()
+        .then(atom())
+        .map(|(neg, atom)| if neg.is_some() { format!("!{atom}") } else { atom })
+}
+
 /// `[atom atom …]`
 fn matrix() -> impl Parser<Tok, Vec<String>, Error = Simple<Tok>> + Clone {
-    atom()
+    matrix_atom()
         .repeated()
         .delimited_by(just(Tok::LBrack), just(Tok::RBrack))
 }
@@ -89,13 +102,67 @@ fn selector() -> impl Parser<Tok, Selector, Error = Simple<Tok>> + Clone {
         .map(Selector)
 }
 
-/// `/ pre? _ post?`
-fn rule_env() -> impl Parser<Tok, RuleEnv, Error = Simple<Tok>> + Clone {
-    just(Tok::Slash)
-        .ignore_then(selector().or_not())
+fn repeat() -> impl Parser<Tok, Repeat, Error = Simple<Tok>> + Clone {
+    choice((
+        just(Tok::RepeatQuestion).to(Repeat::OPTIONAL),
+        just(Tok::RepeatPlus).to(Repeat::ONE_OR_MORE),
+        just(Tok::RepeatStar).to(Repeat::ZERO_OR_MORE),
+    ))
+}
+
+fn pattern() -> impl Parser<Tok, Pattern, Error = Simple<Tok>> + Clone {
+    selector()
+        .then(repeat().or_not())
+        .map(|(selector, repeat)| PatternTerm {
+            selector,
+            repeat: repeat.unwrap_or(Repeat::ONE),
+        })
+        .repeated()
+        .at_least(1)
+        .map(Pattern)
+}
+
+fn pattern_alternatives() -> impl Parser<Tok, PatternAlternatives, Error = Simple<Tok>> + Clone {
+    pattern()
+        .separated_by(just(Tok::Comma))
+        .at_least(1)
+        .delimited_by(just(Tok::LBrace), just(Tok::RBrace))
+        .or(pattern().map(|p| vec![p]))
+        .map(PatternAlternatives)
+}
+
+fn env_branch() -> impl Parser<Tok, EnvBranch, Error = Simple<Tok>> + Clone {
+    pattern()
+        .or_not()
         .then_ignore(just(Tok::Underscore))
-        .then(selector().or_not())
-        .map(|(pre, post)| RuleEnv { pre, post })
+        .then(pattern().or_not())
+        .map(|(pre, post)| EnvBranch { pre, post })
+}
+
+fn env_branches() -> impl Parser<Tok, Vec<EnvBranch>, Error = Simple<Tok>> + Clone {
+    env_branch()
+        .separated_by(just(Tok::Comma))
+        .at_least(1)
+        .delimited_by(just(Tok::LBrace), just(Tok::RBrace))
+        .or(env_branch().map(|e| vec![e]))
+}
+
+/// `/ positive [// negative]`；positive/negative 均可為環境 alternatives。
+fn rule_env() -> impl Parser<Tok, RuleEnv, Error = Simple<Tok>> + Clone {
+    let positive = just(Tok::Slash)
+        .ignore_then(env_branches())
+        .then(just(Tok::DoubleSlash).ignore_then(env_branches()).or_not())
+        .map(|(positive, negative)| RuleEnv {
+            positive,
+            negative: negative.unwrap_or_default(),
+        });
+    let exclusion_only = just(Tok::DoubleSlash)
+        .ignore_then(env_branches())
+        .map(|negative| RuleEnv {
+            positive: Vec::new(),
+            negative,
+        });
+    positive.or(exclusion_only)
 }
 
 // ── 語句 ──
@@ -185,9 +252,9 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
             ordinal,
         });
 
-    let rewrite = selector()
+    let rewrite = pattern_alternatives()
         .then_ignore(just(Tok::Arrow))
-        .then(selector())
+        .then(pattern_alternatives())
         .then(rule_env().or_not())
         .map(|((from, to), env)| Stmt::Rewrite { from, to, env });
 
@@ -197,10 +264,15 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
 // ── 宣告 ──
 
 fn decl() -> impl Parser<Tok, Decl, Error = Simple<Tok>> + Clone {
+    let feature_value = just(Tok::Star)
+        .or_not()
+        .then(atom())
+        .map(|(default, value)| if default.is_some() { format!("*{value}") } else { value });
+
     let feature = kw("Feature")
         .ignore_then(ident())
         .then(
-            atom()
+            feature_value
                 .separated_by(just(Tok::Comma))
                 .at_least(1)
                 .delimited_by(just(Tok::LParen), just(Tok::RParen)),
@@ -227,7 +299,7 @@ fn decl() -> impl Parser<Tok, Decl, Error = Simple<Tok>> + Clone {
 
     let parse_term = just(Tok::At)
         .ignore_then(ident())
-        .then(just(Tok::Question).or_not().map(|q| q.is_some()))
+        .then(just(Tok::RepeatQuestion).or_not().map(|q| q.is_some()))
         .map(|(class, optional)| ParseTerm { class, optional });
     let parse_alt = parse_term.separated_by(just(Tok::Colon).then(just(Tok::Colon))).at_least(1);
     let parse_decl = kw("Parse")
@@ -310,6 +382,16 @@ fn spellout_entry() -> impl Parser<Tok, SpelloutEntry, Error = Simple<Tok>> {
 }
 
 fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
+    #[derive(Clone)]
+    enum HeaderModifier {
+        Filter(Selector),
+        Propagate,
+    }
+
+    let header_modifier = matrix()
+        .map(|m| HeaderModifier::Filter(Selector(vec![Element::Matrix(m)])))
+        .or(kw("propagate").to(HeaderModifier::Propagate));
+
     let header = ident()
         .try_map(|s, span| {
             if s == "stage" {
@@ -318,9 +400,25 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
                 Ok(s)
             }
         })
+        .then(header_modifier.repeated())
         .then_ignore(just(Tok::Colon))
         .then(stmt().or_not())
-        .map(|(name, inline)| Line::RuleHeader(name, inline));
+        .map(|((name, modifiers), inline)| {
+            let mut filter = None;
+            let mut propagate = false;
+            for modifier in modifiers {
+                match modifier {
+                    HeaderModifier::Filter(sel) => filter = Some(sel),
+                    HeaderModifier::Propagate => propagate = true,
+                }
+            }
+            Line::RuleHeader {
+                name,
+                filter,
+                propagate,
+                inline,
+            }
+        });
 
     let spellout_header = kw("Spell-out").then(just(Tok::Colon)).to(Line::SpelloutHeader);
 
@@ -358,7 +456,12 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 }
                 file.decls.push(d);
             }
-            Line::RuleHeader(name, inline) => {
+            Line::RuleHeader {
+                name,
+                filter,
+                propagate,
+                inline,
+            } => {
                 let mut stmts = Vec::new();
                 if let Some(s) = inline {
                     stmts.push(s);
@@ -366,6 +469,8 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 file.rules.push(RuleAst {
                     name,
                     scan: None,
+                    filter,
+                    propagate,
                     stmts,
                 });
             }
@@ -391,6 +496,8 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 file.rules.push(RuleAst {
                     name,
                     scan: Some(head),
+                    filter: None,
+                    propagate: false,
                     stmts: Vec::new(),
                 });
             }
@@ -456,13 +563,16 @@ mod tests {
         match &f.rules[0].stmts[1] {
             Stmt::Rewrite { from, to, env } => {
                 assert_eq!(
-                    from.0,
+                    from.0[0].0[0].selector.0,
                     vec![
                         Element::Matrix(vec!["+voice".into()]),
                         Element::Named("onset".into())
                     ]
                 );
-                assert_eq!(to.0, vec![Element::Matrix(vec!["-voice".into()])]);
+                assert_eq!(
+                    to.0[0].0[0].selector.0,
+                    vec![Element::Matrix(vec!["-voice".into()])]
+                );
                 assert!(env.is_none());
             }
             other => panic!("expected rewrite, got {other:?}"),
@@ -474,8 +584,30 @@ mod tests {
         let f = parse("final: [+voice] => [-voice] / _ #\n");
         match &f.rules[0].stmts[0] {
             Stmt::Rewrite { env: Some(e), .. } => {
-                assert!(e.pre.is_none());
-                assert_eq!(e.post.as_ref().unwrap().0, vec![Element::Boundary]);
+                assert!(e.negative.is_empty());
+                assert_eq!(e.positive.len(), 1);
+                assert!(e.positive[0].pre.is_none());
+                assert_eq!(
+                    e.positive[0].post.as_ref().unwrap().0[0].selector.0,
+                    vec![Element::Boundary]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_spaced_deletion_and_exclusion_only_environment() {
+        let f = parse("reduce:\n  [stop] [fric] => [aspir] * // _ #\n");
+        match &f.rules[0].stmts[0] {
+            Stmt::Rewrite { from, to, env } => {
+                assert_eq!(from.0[0].0.len(), 2);
+                assert_eq!(to.0[0].0.len(), 2);
+                assert_eq!(to.0[0].0[1].selector.0, vec![Element::Star]);
+                assert_eq!(to.0[0].0[1].repeat, Repeat::ONE);
+                let env = env.as_ref().expect("exclusion environment");
+                assert!(env.positive.is_empty());
+                assert_eq!(env.negative.len(), 1);
             }
             other => panic!("{other:?}"),
         }

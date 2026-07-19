@@ -55,7 +55,12 @@ fn stmt_actions(p: &Program, w: &Word, s: &LoweredStmt) -> Result<Vec<Action>, E
         LoweredStmt::DominateEmpty { level, class, ward } => {
             verbs::dominate_empty(w, *level, class, *ward)
         }
-        LoweredStmt::Rewrite { m, out, env } => verbs::rewrite(w, &p.env.inv, m, out, env),
+        LoweredStmt::SequenceRewrite {
+            expressions,
+            filter,
+        } => {
+            verbs::rewrite_sequence(w, &p.env.inv, expressions, filter.as_ref())
+        }
         LoweredStmt::ScanAssoc {
             tier,
             along,
@@ -94,7 +99,7 @@ fn class_of(rule: &LoweredRule) -> VerbClass {
                 | LoweredStmt::Fill { .. }
                 | LoweredStmt::Spread { .. }
                 | LoweredStmt::Shift { .. }
-                | LoweredStmt::Rewrite { .. }
+                | LoweredStmt::SequenceRewrite { .. }
                 | LoweredStmt::ScanAssoc { .. }
                 | LoweredStmt::ScanValueRewrite { .. }
         )
@@ -115,28 +120,56 @@ pub fn surface(p: &Program, w: &Word) -> Option<Result<String, EngineError>> {
 
 /// 對單詞跑整個規則序列;回傳每規則 commit 後的快照紀錄。
 pub fn run_program(p: &Program, input: Word) -> Result<Vec<StepRecord>, EngineError> {
+    const PROPAGATION_LIMIT: usize = 1_024;
     let mut w = input;
     let mut records = Vec::with_capacity(p.rules.len());
     for rule in &p.rules {
-        // B5:同規則各語句共享凍結前狀態
-        let mut actions = Vec::new();
-        for s in &rule.stmts {
-            actions.extend(stmt_actions(p, &w, s)?);
-        }
-        let noop = actions.is_empty();
-        let out = run(&w, &actions, class_of(rule))?;
-        w = out.word;
-        let mut diags = diag::from_issues(&out.issues);
+        let mut seen = vec![w.clone()];
+        let mut iteration = 0usize;
+        let mut noop = true;
+        let mut reparse_pending = false;
+        let final_issues = loop {
+            // B5:同規則各語句共享當次凍結快照；propagate 只在 commit 後開下一輪。
+            let mut actions = Vec::new();
+            for s in &rule.stmts {
+                actions.extend(stmt_actions(p, &w, s)?);
+            }
+            noop &= actions.is_empty();
+            let out = run(&w, &actions, class_of(rule))?;
+            let issues = out.issues;
+            reparse_pending |= out.reparse_pending;
+            let next = out.word;
+            iteration += 1;
+            if !rule.propagate || next == w {
+                w = next;
+                break issues;
+            }
+            if iteration >= PROPAGATION_LIMIT {
+                return Err(EngineError::PropagationLimit {
+                    rule: rule.name.clone(),
+                    limit: PROPAGATION_LIMIT,
+                });
+            }
+            if seen.contains(&next) {
+                return Err(EngineError::PropagationCycle {
+                    rule: rule.name.clone(),
+                    steps: iteration,
+                });
+            }
+            seen.push(next.clone());
+            w = next;
+        };
+        let mut diags = diag::from_issues(&final_issues);
         if noop {
             diags.push(Diag::info(format!("rule {}: no applicable target (noop)", rule.name))); // B8
         }
-        if out.reparse_pending {
+        if reparse_pending {
             diags.push(Diag::info(format!("rule {}: lazy reparse pending", rule.name)));
         }
         records.push(StepRecord {
             rule: rule.name.clone(),
             word: w.clone(),
-            issues: out.issues,
+            issues: final_issues,
             diags,
         });
     }

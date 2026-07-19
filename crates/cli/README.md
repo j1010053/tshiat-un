@@ -7,8 +7,38 @@ Autosegmental(自體段)音變 DSL:多層音韻表徵(聲調/鼻化/和諧為一
 
 ```
 tshiatun <rules.qy> <words.txt>            # 詞表 → 詞表′(一行一詞)
-conlang --trace <rules.qy> <words.txt>    # 逐規則推導表(每 commit 一行)+ spell-out
+tshiatun --trace <rules.qy> <words.txt>    # 逐規則推導表(每 commit 一行)+ spell-out
+tshiatun convert lexurgy input.lsc -o output.qy
+tshiatun convert lexurgy --strict input.lsc > output.qy
 ```
+
+## Lexurgy `.lsc` 相容層
+
+轉換器保留來源行列與 UTF-8 span，將 Lexurgy 詞界 `$` 轉為 qy `#`、矩陣內
+`$Place` 轉為 `αPlace`。預設會把暫緩的完整 statement／rule block 保存成 qy
+註解並輸出 warning；`--strict` 則直接拒絕。CLI 寫檔前會再編譯產生的 qy，
+避免回報一份實際不能載入的檔案。
+
+目前可執行的線性／音段子集：
+
+- `Feature`（含 `*default`）、`Symbol`、平面 `Class` 與未宣告 opaque literal。
+- 多音段 input/output literal（依宣告 symbol 貪婪切分，支援合併）、`*` 刪除、
+  `?`／`*`／`+` 量詞與有序回溯。
+- `{A, B} => {C, D}` 位置配對、同 expression 重疊優先序。
+- 矩陣否定 `!value`、特徵變數 `αFeature`、`/` 正環境與 `//` 排除環境。
+- 規則 filter 的 filtered projection、`propagate` 固定點與循環／上限偵測。
+- 簡單非 floating、非重音的附加符號；轉換器會產生對應 Symbol variants。
+
+目前明確暫緩：
+
+- Deromanizer／Romanizer。
+- Syllables、syllable feature、stress 與 autosegment `Element`。
+- capture（`$1`、`$.1`）、跨詞規則 `$$`、Then／Else。
+- group、數值量詞範圍、`ltr`／`rtl` 與 floating／`first` 等進階附加符號。
+- 會增加音段數的 literal replacement（例如 `a => bc`）；CLI 目前會拒絕，
+  不會以單一 opaque symbol 近似。
+
+上述暫緩項目不會被靜默近似成另一種 qy 語意。
 
 ## 規則檔速查
 

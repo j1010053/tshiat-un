@@ -1,0 +1,45 @@
+/* Tokyo Japanese lexical-accent transfer: UniDic regression inventory. */
+Feature Type(*cons, vowel)
+Feature Accent(*plain, accent)
+Symbol a [vowel]
+Symbol i [vowel]
+Symbol u [vowel]
+Symbol e [vowel]
+Symbol o [vowel]
+Symbol á [vowel accent]
+Symbol í [vowel accent]
+Symbol ú [vowel accent]
+Symbol é [vowel accent]
+Symbol ó [vowel accent]
+Symbol k
+Symbol s
+Symbol t
+Symbol n
+Symbol h
+Symbol m
+Symbol y
+Symbol r
+Symbol w
+Symbol g
+Symbol z
+Symbol d
+Symbol b
+Symbol p
+Class vowel {a, i, u, e, o, á, í, ú, é, ó}
+Melody tone {H, L} anchor mora
+lexical-tone-transfer:
+    insert H floating near mora / [accent] _
+dock-lexical-tone:
+    dock tone&floating strategy nearest
+erase-deep-accent:
+    á => a
+    í => i
+    ú => u
+    é => e
+    ó => o
+default-low:
+    fill tone Ø => L within pword
+Spell-out:
+    order tone
+    empty tone => L
+    floating tone => drop
