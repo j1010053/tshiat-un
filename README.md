@@ -19,12 +19,14 @@ tshiatun convert lexurgy rules.lsc -o rules.qy
   線性模型會丟失的聲調行為,這裡是原生語意。
 - **韻律結構 = Span 層**:空莫拉是可修復的暫態(補償性延長)、weight-by-position、
   lazy reparse、可自定韻律域。
-- **凍結快照語意**:每規則一次 commit;parallel 規則不自我餵食;iterative(spread/shift)
-  顯式方向。
+- **凍結快照語意**:每個 simultaneous leaf 一次 commit；parallel expression
+  不自我餵食，`Then:` 才建立後續 commit；iterative(spread/shift)顯式方向。
 - **Scan**:全域位置定址的唯一入口(序數、序列相鄰、第一個 Ø)。
 - **Spell-out 純函數**:contour 查表、衝突檢查、長元音 ː。
-- **Lexurgy 匯入**:`.lsc → .qy` 的 segmental 子集，支援 `αFeature`、`#`、
-  序列量詞、有序 alternatives、排除環境、filter、propagate 與簡單附加符號；
+- **Lexurgy 匯入**:`.lsc → .qy` 的 segmental 子集，支援獨立 `α/β/γFeature`
+  （含 `\a\`／`\b\`／`\g\` ASCII aliases）、`#`、
+  序列量詞、有序 alternatives、排除環境、filter、propagate、`Then:`／`Else:`
+  block 與簡單附加符號；
   stress／syllable／autosegment 與轉寫會以可定位診斷暫緩。
 - 詳細語法速查:`crates/cli/README.md`;完整規格見主專案設計文件。
 - 入門教學:[`tutorial/`](tutorial/README.md)（最小規則、特徵／環境、旋律層與 Lexurgy 匯入）。

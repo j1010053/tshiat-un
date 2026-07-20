@@ -20,7 +20,7 @@ use crate::repr::intern::{SymId, ValId};
 use crate::repr::inventory::Inventory;
 use crate::repr::melody::MelodyTier;
 use crate::repr::prosody::AnchorRef;
-use crate::repr::word::Word;
+use crate::repr::word::{MorphUnit, Word};
 use crate::strategy::{self, Strategy};
 
 /// 序列 matcher 的重複範圍。`max=None` 表示無上限。
@@ -30,13 +30,38 @@ pub struct SegRepeat {
     pub max: Option<usize>,
 }
 
-/// 一個音段 selector。`vars` 中每個 mask 代表 `[αFeature]`：首次命中時綁定，
-/// 後續命中時要求同值。
+/// A contiguous segment-axis domain visible to one stage evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionScope {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl ExecutionScope {
+    pub fn whole(word: &Word) -> Self {
+        Self {
+            lo: 0,
+            hi: word.skeleton.len() as u32,
+        }
+    }
+}
+
+/// A feature-variable reference. Identity and field are deliberately separate:
+/// `[αPlace]` and `[βPlace]` bind independently, while two `[αPlace]`
+/// references share one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FeatureVariable {
+    pub id: char,
+    pub mask: FeatBits,
+}
+
+/// 一個音段 selector。`vars` 中每個變數首次命中時綁定，後續同 identity + field
+/// 的引用要求同值。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SegPredicate {
     pub required: FeatBits,
     pub forbidden: FeatBits,
-    pub vars: Vec<FeatBits>,
+    pub vars: Vec<FeatureVariable>,
     pub class: Option<Vec<SymId>>,
     pub pos: Option<SegPos>,
 }
@@ -47,7 +72,14 @@ pub struct SegPredicate {
 pub enum SeqTermKind {
     Segment(SegPredicate),
     Literal(Vec<SymId>),
+    /// Edge of a prosodic word (`#`).
     Boundary,
+    /// Actual seam between adjacent prosodic words (`##`).
+    InterWordBoundary,
+    /// Seam between adjacent explicit stem domains (`+`).
+    StemBoundary,
+    /// Edge of the complete phrase (`||`).
+    PhraseBoundary,
     SylBoundary,
 }
 
@@ -75,7 +107,7 @@ pub struct SeqEnv {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldValue {
     Constant { mask: FeatBits, value: FeatBits },
-    Variable { mask: FeatBits },
+    Variable(FeatureVariable),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,31 +456,31 @@ pub fn rewrite(
 }
 
 #[derive(Debug, Clone, Default)]
-struct FeatureBindings(Vec<(FeatBits, FeatBits)>);
+struct FeatureBindings(Vec<(FeatureVariable, FeatBits)>);
 
 impl FeatureBindings {
-    fn match_or_bind(&mut self, mask: FeatBits, value: FeatBits) -> bool {
-        if let Some((_, bound)) = self.0.iter().find(|(m, _)| *m == mask) {
+    fn match_or_bind(&mut self, variable: FeatureVariable, value: FeatBits) -> bool {
+        if let Some((_, bound)) = self.0.iter().find(|(candidate, _)| *candidate == variable) {
             *bound == value
         } else {
-            self.0.push((mask, value));
+            self.0.push((variable, value));
             true
         }
     }
 
-    fn get(&self, mask: FeatBits) -> Option<FeatBits> {
-        self.0.iter().find(|(m, _)| *m == mask).map(|(_, v)| *v)
+    fn get(&self, variable: FeatureVariable) -> Option<FeatBits> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| *candidate == variable)
+            .map(|(_, value)| *value)
     }
 }
 
 impl SegPredicate {
-    fn matches_with_bindings(
-        &self,
-        w: &Word,
-        idx: usize,
-        bindings: &mut FeatureBindings,
-    ) -> bool {
-        let Some(seg) = w.skeleton.get(idx) else { return false };
+    fn matches_with_bindings(&self, w: &Word, idx: usize, bindings: &mut FeatureBindings) -> bool {
+        let Some(seg) = w.skeleton.get(idx) else {
+            return false;
+        };
         if !seg.feats.contains(self.required)
             || !seg.feats.intersect(self.forbidden).is_empty()
             || self.class.as_ref().is_some_and(|c| !c.contains(&seg.sym))
@@ -462,7 +494,7 @@ impl SegPredicate {
         }
         self.vars
             .iter()
-            .all(|&mask| bindings.match_or_bind(mask, seg.feats.intersect(mask)))
+            .all(|&variable| bindings.match_or_bind(variable, seg.feats.intersect(variable.mask)))
     }
 }
 
@@ -473,31 +505,201 @@ struct SeqMatch {
     bindings: FeatureBindings,
 }
 
-fn syllable_boundary_on_axis(w: &Word, axis: &[usize], pos: usize) -> bool {
-    if pos == 0 || pos == axis.len() {
-        return true;
+fn boundary_interval(scope: ExecutionScope, axis: &[usize], pos: usize) -> Option<(u32, u32)> {
+    if pos > axis.len() {
+        return None;
     }
-    let syl_of = |idx: usize| {
-        w.prosody
-            .syllables
-            .iter()
-            .position(|s| s.contains_idx(idx as u32))
+    let lo = if pos == 0 {
+        scope.lo
+    } else {
+        axis[pos - 1] as u32 + 1
     };
-    syl_of(axis[pos - 1]) != syl_of(axis[pos])
+    let hi = if pos == axis.len() {
+        scope.hi
+    } else {
+        axis[pos] as u32
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn coordinate_matches(
+    scope: ExecutionScope,
+    axis: &[usize],
+    pos: usize,
+    coordinates: impl IntoIterator<Item = u32>,
+) -> bool {
+    let Some((lo, hi)) = boundary_interval(scope, axis, pos) else {
+        return false;
+    };
+    coordinates
+        .into_iter()
+        .any(|coordinate| lo <= coordinate && coordinate <= hi)
+}
+
+fn word_brackets(w: &Word) -> Vec<(u32, u32)> {
+    let mut words: Vec<_> = w
+        .morph
+        .iter()
+        .filter(|bracket| bracket.unit == MorphUnit::Word)
+        .map(|bracket| (bracket.lo, bracket.hi))
+        .collect();
+    if words.is_empty() {
+        words.push((0, w.skeleton.len() as u32));
+    }
+    words.sort_unstable();
+    words
+}
+
+fn inter_word_boundaries(w: &Word) -> Vec<u32> {
+    word_brackets(w)
+        .windows(2)
+        .filter_map(|pair| (pair[0].1 == pair[1].0).then_some(pair[0].1))
+        .collect()
+}
+
+#[derive(Debug, Clone, Default)]
+struct MatchCursor {
+    neighboring_segment: Option<usize>,
+    inter_word_permissions: Vec<(u32, u32)>,
+}
+
+impl MatchCursor {
+    fn next_to(segment: Option<usize>) -> Self {
+        Self {
+            neighboring_segment: segment,
+            inter_word_permissions: Vec::new(),
+        }
+    }
+
+    fn authorize_inter_word(
+        &mut self,
+        w: &Word,
+        scope: ExecutionScope,
+        axis: &[usize],
+        pos: usize,
+    ) {
+        if let Some(interval) = boundary_interval(scope, axis, pos) {
+            debug_assert!(inter_word_boundaries(w)
+                .into_iter()
+                .any(|coordinate| interval.0 <= coordinate && coordinate <= interval.1));
+            // One `##` is one permission token even when a filtered axis hides
+            // an entire intervening word and the interval contains two seams.
+            self.inter_word_permissions.push(interval);
+        }
+    }
+
+    fn authorize_transition(&mut self, w: &Word, left: usize, right: usize) -> bool {
+        for coordinate in inter_word_boundaries(w)
+            .into_iter()
+            .filter(|coordinate| left < *coordinate as usize && *coordinate as usize <= right)
+        {
+            let Some(permission) = self
+                .inter_word_permissions
+                .iter()
+                .position(|(lo, hi)| *lo <= coordinate && coordinate <= *hi)
+            else {
+                return false;
+            };
+            self.inter_word_permissions.remove(permission);
+        }
+        true
+    }
+
+    fn consume_forward(&mut self, w: &Word, indices: &[usize]) -> bool {
+        if indices.is_empty() {
+            return true;
+        }
+        let mut previous = self.neighboring_segment;
+        for &index in indices {
+            if previous.is_some_and(|left| !self.authorize_transition(w, left, index)) {
+                return false;
+            }
+            previous = Some(index);
+        }
+        self.neighboring_segment = previous;
+        self.inter_word_permissions.clear();
+        true
+    }
+
+    fn consume_backward(&mut self, w: &Word, indices: &[usize]) -> bool {
+        if indices.is_empty() {
+            return true;
+        }
+        let mut next = self.neighboring_segment;
+        for &index in indices.iter().rev() {
+            if next.is_some_and(|right| !self.authorize_transition(w, index, right)) {
+                return false;
+            }
+            next = Some(index);
+        }
+        self.neighboring_segment = next;
+        self.inter_word_permissions.clear();
+        true
+    }
+}
+
+fn zero_width_matches(
+    w: &Word,
+    scope: ExecutionScope,
+    axis: &[usize],
+    pos: usize,
+    kind: &SeqTermKind,
+) -> bool {
+    match kind {
+        SeqTermKind::Boundary => {
+            let coordinates = word_brackets(w).into_iter().flat_map(|(lo, hi)| [lo, hi]);
+            coordinate_matches(scope, axis, pos, coordinates)
+        }
+        SeqTermKind::InterWordBoundary => {
+            coordinate_matches(scope, axis, pos, inter_word_boundaries(w))
+        }
+        SeqTermKind::StemBoundary => {
+            let words = word_brackets(w);
+            let mut stems: Vec<_> = w
+                .morph
+                .iter()
+                .filter(|bracket| bracket.unit == MorphUnit::Stem)
+                .map(|bracket| (bracket.lo, bracket.hi))
+                .collect();
+            stems.sort_unstable();
+            let coordinates = stems.windows(2).filter_map(|pair| {
+                let seam = pair[0].1;
+                let inside_one_word = words
+                    .iter()
+                    .any(|word| word.0 <= pair[0].0 && pair[1].1 <= word.1);
+                (seam == pair[1].0 && inside_one_word).then_some(seam)
+            });
+            coordinate_matches(scope, axis, pos, coordinates)
+        }
+        SeqTermKind::PhraseBoundary => {
+            coordinate_matches(scope, axis, pos, [0, w.skeleton.len() as u32])
+        }
+        SeqTermKind::SylBoundary => {
+            let coordinates = w
+                .prosody
+                .syllables
+                .iter()
+                .flat_map(|syllable| [syllable.lo, syllable.hi]);
+            coordinate_matches(scope, axis, pos, coordinates)
+        }
+        SeqTermKind::Segment(_) | SeqTermKind::Literal(_) => false,
+    }
 }
 
 fn match_term_once(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     term: &SeqTerm,
     pos: usize,
     bindings: &FeatureBindings,
 ) -> Option<(usize, FeatureBindings, Vec<usize>)> {
     match &term.kind {
-        SeqTermKind::Boundary => {
-            (pos == 0 || pos == axis.len()).then(|| (pos, bindings.clone(), Vec::new()))
-        }
-        SeqTermKind::SylBoundary => syllable_boundary_on_axis(w, axis, pos)
+        SeqTermKind::Boundary
+        | SeqTermKind::InterWordBoundary
+        | SeqTermKind::StemBoundary
+        | SeqTermKind::PhraseBoundary
+        | SeqTermKind::SylBoundary => zero_width_matches(w, scope, axis, pos, &term.kind)
             .then(|| (pos, bindings.clone(), Vec::new())),
         SeqTermKind::Segment(pred) => {
             let idx = *axis.get(pos)?;
@@ -532,12 +734,14 @@ fn charge_match_state(states: &mut usize) -> Result<(), EngineError> {
 
 fn collect_pattern_terms(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     pattern: &SeqPattern,
     term_idx: usize,
     pos: usize,
     bindings: FeatureBindings,
     groups: Vec<Vec<usize>>,
+    cursor: MatchCursor,
     states: &mut usize,
     results: &mut Vec<SeqMatch>,
 ) -> Result<(), EngineError> {
@@ -568,15 +772,25 @@ fn collect_pattern_terms(
     for count in (term.repeat.min..=max).rev() {
         let mut at = pos;
         let mut next_bindings = bindings.clone();
+        let mut next_cursor = cursor.clone();
         let mut matched = Vec::new();
         let mut ok = true;
         for _ in 0..count {
-            let Some((next, b, indices)) = match_term_once(w, axis, term, at, &next_bindings) else {
+            let Some((next, b, indices)) =
+                match_term_once(w, scope, axis, term, at, &next_bindings)
+            else {
                 ok = false;
                 break;
             };
             // 零寬 term 不可被重複，避免無限匹配。
             if next == at && count > 1 {
+                ok = false;
+                break;
+            }
+            if matches!(&term.kind, SeqTermKind::InterWordBoundary) {
+                next_cursor.authorize_inter_word(w, scope, axis, at);
+            }
+            if !next_cursor.consume_forward(w, &indices) {
                 ok = false;
                 break;
             }
@@ -591,12 +805,14 @@ fn collect_pattern_terms(
         next_groups.push(matched);
         collect_pattern_terms(
             w,
+            scope,
             axis,
             pattern,
             term_idx + 1,
             at,
             next_bindings,
             next_groups,
+            next_cursor,
             states,
             results,
         )?;
@@ -606,21 +822,25 @@ fn collect_pattern_terms(
 
 fn match_pattern(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     pattern: &SeqPattern,
     start: usize,
     bindings: FeatureBindings,
+    neighboring_segment: Option<usize>,
 ) -> Result<Vec<SeqMatch>, EngineError> {
     let mut states = 0;
     let mut results = Vec::new();
     collect_pattern_terms(
         w,
+        scope,
         axis,
         pattern,
         0,
         start,
         bindings,
         Vec::new(),
+        MatchCursor::next_to(neighboring_segment),
         &mut states,
         &mut results,
     )?;
@@ -629,24 +849,25 @@ fn match_pattern(
 
 fn match_term_once_backward(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     term: &SeqTerm,
     pos: usize,
     bindings: &FeatureBindings,
-) -> Option<(usize, FeatureBindings)> {
+) -> Option<(usize, FeatureBindings, Vec<usize>)> {
     match &term.kind {
-        SeqTermKind::Boundary => {
-            (pos == 0 || pos == axis.len()).then(|| (pos, bindings.clone()))
-        }
-        SeqTermKind::SylBoundary => {
-            syllable_boundary_on_axis(w, axis, pos).then(|| (pos, bindings.clone()))
-        }
+        SeqTermKind::Boundary
+        | SeqTermKind::InterWordBoundary
+        | SeqTermKind::StemBoundary
+        | SeqTermKind::PhraseBoundary
+        | SeqTermKind::SylBoundary => zero_width_matches(w, scope, axis, pos, &term.kind)
+            .then(|| (pos, bindings.clone(), Vec::new())),
         SeqTermKind::Segment(pred) => {
             let previous = pos.checked_sub(1)?;
             let idx = *axis.get(previous)?;
             let mut next_bindings = bindings.clone();
             pred.matches_with_bindings(w, idx, &mut next_bindings)
-                .then_some((previous, next_bindings))
+                .then_some((previous, next_bindings, vec![idx]))
         }
         SeqTermKind::Literal(symbols) => {
             let start = pos.checked_sub(symbols.len())?;
@@ -655,18 +876,20 @@ fn match_term_once_backward(
                 .iter()
                 .zip(symbols)
                 .all(|(&idx, &symbol)| w.skeleton[idx].sym == symbol)
-                .then(|| (start, bindings.clone()))
+                .then(|| (start, bindings.clone(), indices.to_vec()))
         }
     }
 }
 
 fn collect_pattern_terms_backward(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     pattern: &SeqPattern,
     term_count: usize,
     pos: usize,
     bindings: FeatureBindings,
+    cursor: MatchCursor,
     states: &mut usize,
     results: &mut Vec<FeatureBindings>,
 ) -> Result<(), EngineError> {
@@ -691,15 +914,23 @@ fn collect_pattern_terms_backward(
     for count in (term.repeat.min..=max).rev() {
         let mut at = pos;
         let mut next_bindings = bindings.clone();
+        let mut next_cursor = cursor.clone();
         let mut ok = true;
         for _ in 0..count {
-            let Some((next, updated)) =
-                match_term_once_backward(w, axis, term, at, &next_bindings)
+            let Some((next, updated, indices)) =
+                match_term_once_backward(w, scope, axis, term, at, &next_bindings)
             else {
                 ok = false;
                 break;
             };
             if next == at && count > 1 {
+                ok = false;
+                break;
+            }
+            if matches!(&term.kind, SeqTermKind::InterWordBoundary) {
+                next_cursor.authorize_inter_word(w, scope, axis, at);
+            }
+            if !next_cursor.consume_backward(w, &indices) {
                 ok = false;
                 break;
             }
@@ -709,11 +940,13 @@ fn collect_pattern_terms_backward(
         if ok {
             collect_pattern_terms_backward(
                 w,
+                scope,
                 axis,
                 pattern,
                 term_count - 1,
                 at,
                 next_bindings,
+                next_cursor,
                 states,
                 results,
             )?;
@@ -724,20 +957,24 @@ fn collect_pattern_terms_backward(
 
 fn match_pattern_ending(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     pattern: &SeqPattern,
     end: usize,
     bindings: FeatureBindings,
+    neighboring_segment: Option<usize>,
 ) -> Result<Vec<FeatureBindings>, EngineError> {
     let mut states = 0;
     let mut results = Vec::new();
     collect_pattern_terms_backward(
         w,
+        scope,
         axis,
         pattern,
         pattern.0.len(),
         end,
         bindings,
+        MatchCursor::next_to(neighboring_segment),
         &mut states,
         &mut results,
     )?;
@@ -746,21 +983,27 @@ fn match_pattern_ending(
 
 fn env_branch_matches(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     branch: &SeqEnvBranch,
     start: usize,
     end: usize,
     bindings: FeatureBindings,
+    first_target: Option<usize>,
+    last_target: Option<usize>,
 ) -> Result<Option<FeatureBindings>, EngineError> {
     let pre_bindings = match &branch.pre {
         None => vec![bindings],
-        Some(pre) => match_pattern_ending(w, axis, pre, start, bindings)?,
+        Some(pre) => match_pattern_ending(w, scope, axis, pre, start, bindings, first_target)?,
     };
     for bindings in pre_bindings {
         match &branch.post {
             None => return Ok(Some(bindings)),
             Some(post) => {
-                if let Some(matched) = match_pattern(w, axis, post, end, bindings)?.into_iter().next()
+                if let Some(matched) =
+                    match_pattern(w, scope, axis, post, end, bindings, last_target)?
+                        .into_iter()
+                        .next()
                 {
                     return Ok(Some(matched.bindings));
                 }
@@ -772,20 +1015,31 @@ fn env_branch_matches(
 
 fn environment_matches(
     w: &Word,
+    scope: ExecutionScope,
     axis: &[usize],
     env: &SeqEnv,
     start: usize,
     end: usize,
     bindings: FeatureBindings,
+    first_target: Option<usize>,
+    last_target: Option<usize>,
 ) -> Result<Option<FeatureBindings>, EngineError> {
     let positive = if env.positive.is_empty() {
         Some(bindings)
     } else {
         let mut found = None;
         for branch in &env.positive {
-            if let Some(bindings) =
-                env_branch_matches(w, axis, branch, start, end, bindings.clone())?
-            {
+            if let Some(bindings) = env_branch_matches(
+                w,
+                scope,
+                axis,
+                branch,
+                start,
+                end,
+                bindings.clone(),
+                first_target,
+                last_target,
+            )? {
                 found = Some(bindings);
                 break;
             }
@@ -796,7 +1050,19 @@ fn environment_matches(
         return Ok(None);
     };
     for branch in &env.negative {
-        if env_branch_matches(w, axis, branch, start, end, positive.clone())?.is_some() {
+        if env_branch_matches(
+            w,
+            scope,
+            axis,
+            branch,
+            start,
+            end,
+            positive.clone(),
+            first_target,
+            last_target,
+        )?
+        .is_some()
+        {
             return Ok(None);
         }
     }
@@ -825,7 +1091,11 @@ fn candidate_actions(
             SeqOut::Symbol(sym) => {
                 let feats = inv.feats_of(*sym).unwrap_or_default();
                 if let Some((&first, rest)) = group.split_first() {
-                    actions.push(Action::SegRewrite { idx: first, sym: *sym, feats });
+                    actions.push(Action::SegRewrite {
+                        idx: first,
+                        sym: *sym,
+                        feats,
+                    });
                     // literal output applied to a repeated input collapses it to one segment.
                     actions.extend(rest.iter().copied().map(|idx| Action::SegDelete { idx }));
                 }
@@ -861,12 +1131,12 @@ fn candidate_actions(
                             FieldValue::Constant { mask, value } => {
                                 feats = feats.set_field(mask, value)
                             }
-                            FieldValue::Variable { mask } => {
+                            FieldValue::Variable(variable) => {
                                 let value = candidate
                                     .bindings
-                                    .get(mask)
+                                    .get(variable)
                                     .ok_or(EngineError::UnboundFeatureVariable { idx })?;
-                                feats = feats.set_field(mask, value);
+                                feats = feats.set_field(variable.mask, value);
                             }
                         }
                     }
@@ -892,49 +1162,80 @@ pub fn rewrite_sequence(
     expressions: &[SeqRewriteExpression],
     filter: Option<&SegPredicate>,
 ) -> Result<Vec<Action>, EngineError> {
-    let axis: Vec<usize> = (0..w.skeleton.len())
+    rewrite_sequence_scoped(w, inv, expressions, filter, &[ExecutionScope::whole(w)])
+}
+
+/// Sequence rewrite constrained to one or more disjoint stage domains.
+/// Matching and environments cannot cross a scope edge, while structural
+/// boundary assertions continue to refer to the original phrase structure.
+pub fn rewrite_sequence_scoped(
+    w: &Word,
+    inv: &Inventory,
+    expressions: &[SeqRewriteExpression],
+    filter: Option<&SegPredicate>,
+    scopes: &[ExecutionScope],
+) -> Result<Vec<Action>, EngineError> {
+    let filtered_axis: Vec<usize> = (0..w.skeleton.len())
         .filter(|&idx| {
-            filter.is_none_or(|pred| {
-                pred.matches_with_bindings(w, idx, &mut FeatureBindings::default())
+            filter.is_none_or(|predicate| {
+                predicate.matches_with_bindings(w, idx, &mut FeatureBindings::default())
             })
         })
         .collect();
 
     let mut candidates = Vec::new();
     for expression in expressions {
-        for start in 0..=axis.len() {
-            for clause in &expression.alternatives {
-                let matches = match_pattern(
-                    w,
-                    &axis,
-                    &clause.input,
-                    start,
-                    FeatureBindings::default(),
-                )?;
-                for matched in matches {
-                    if matched.end == start || matched.groups.len() != clause.output.len() {
-                        continue;
-                    }
-                    let Some(bindings) = environment_matches(
+        for &scope in scopes {
+            if scope.lo > scope.hi || scope.hi as usize > w.skeleton.len() {
+                continue;
+            }
+            let axis: Vec<usize> = filtered_axis
+                .iter()
+                .copied()
+                .filter(|&index| scope.lo <= index as u32 && (index as u32) < scope.hi)
+                .collect();
+            for start in 0..=axis.len() {
+                for clause in &expression.alternatives {
+                    let matches = match_pattern(
                         w,
+                        scope,
                         &axis,
-                        &clause.env,
+                        &clause.input,
                         start,
-                        matched.end,
-                        matched.bindings,
-                    )? else {
-                        continue;
-                    };
-                    let mut claimed: Vec<usize> =
-                        matched.groups.iter().flatten().copied().collect();
-                    claimed.sort_unstable();
-                    claimed.dedup();
-                    candidates.push(RewriteCandidate {
-                        groups: matched.groups,
-                        bindings,
-                        output: &clause.output,
-                        claimed,
-                    });
+                        FeatureBindings::default(),
+                        None,
+                    )?;
+                    for matched in matches {
+                        if matched.end == start || matched.groups.len() != clause.output.len() {
+                            continue;
+                        }
+                        let first_target = matched.groups.iter().flatten().copied().min();
+                        let last_target = matched.groups.iter().flatten().copied().max();
+                        let Some(bindings) = environment_matches(
+                            w,
+                            scope,
+                            &axis,
+                            &clause.env,
+                            start,
+                            matched.end,
+                            matched.bindings,
+                            first_target,
+                            last_target,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let mut claimed: Vec<usize> =
+                            matched.groups.iter().flatten().copied().collect();
+                        claimed.sort_unstable();
+                        claimed.dedup();
+                        candidates.push(RewriteCandidate {
+                            groups: matched.groups,
+                            bindings,
+                            output: &clause.output,
+                            claimed,
+                        });
+                    }
                 }
             }
         }
@@ -1079,26 +1380,55 @@ pub fn spread(
         }
         let min = a.links.iter().map(|l| l.index).min().unwrap_or(0);
         let max = a.links.iter().map(|l| l.index).max().unwrap_or(0);
+        let (source_lo, source_hi) = anchor_seg_range(w, level, min);
+        let containing_word = || {
+            w.morph
+                .iter()
+                .find(|bracket| {
+                    bracket.unit == MorphUnit::Word
+                        && bracket.lo <= source_lo
+                        && source_hi <= bracket.hi
+                })
+                .map(|bracket| (bracket.lo, bracket.hi))
+                .unwrap_or((0, w.skeleton.len() as u32))
+        };
         let dom = match within {
-            Domain::Pword => (0, w.skeleton.len() as u32),
+            Domain::Pword => containing_word(),
             Domain::Stem => {
-                let (slo, shi) = anchor_seg_range(w, level, min);
                 w.morph
                     .iter()
-                    .find(|b| {
-                        b.unit == crate::repr::word::MorphUnit::Stem && b.lo <= slo && shi <= b.hi
-                    })
+                    .find(|b| b.unit == MorphUnit::Stem && b.lo <= source_lo && source_hi <= b.hi)
                     .map(|b| (b.lo, b.hi))
                     // 缺括號:M0 以全詞續跑(相應 warn 屬 diag,步驟 6+)
-                    .unwrap_or((0, w.skeleton.len() as u32))
+                    .unwrap_or_else(containing_word)
             }
         };
         match ward {
-            Ward::Rightward => fronts.push(Front { seq: si, cur: max, dir: 1, dom }),
-            Ward::Leftward => fronts.push(Front { seq: si, cur: min, dir: -1, dom }),
+            Ward::Rightward => fronts.push(Front {
+                seq: si,
+                cur: max,
+                dir: 1,
+                dom,
+            }),
+            Ward::Leftward => fronts.push(Front {
+                seq: si,
+                cur: min,
+                dir: -1,
+                dom,
+            }),
             Ward::Bidirectional => {
-                fronts.push(Front { seq: si, cur: max, dir: 1, dom });
-                fronts.push(Front { seq: si, cur: min, dir: -1, dom });
+                fronts.push(Front {
+                    seq: si,
+                    cur: max,
+                    dir: 1,
+                    dom,
+                });
+                fronts.push(Front {
+                    seq: si,
+                    cur: min,
+                    dir: -1,
+                    dom,
+                });
             }
         }
     }
@@ -1452,8 +1782,10 @@ mod tests {
         let atr = SymId(300);
         let plus = ValId(7);
         let mut t = MelodyTier::new(atr, Level::Mora, vec![plus]);
-        t.seq.push(Autoseg::linked(plus, vec![AnchorRef::new(Level::Mora, 0)]));
-        t.seq.push(Autoseg::linked(plus, vec![AnchorRef::new(Level::Mora, 4)]));
+        t.seq
+            .push(Autoseg::linked(plus, vec![AnchorRef::new(Level::Mora, 0)]));
+        t.seq
+            .push(Autoseg::linked(plus, vec![AnchorRef::new(Level::Mora, 4)]));
         w.melodies.push(t);
 
         let acts = spread(
@@ -1481,8 +1813,10 @@ mod tests {
         let mut w = cvcv([FeatBits::EMPTY, FeatBits::EMPTY]);
         {
             let t = w.tier_mut(TONE).unwrap();
-            t.seq.push(Autoseg::linked(H, vec![AnchorRef::new(Level::Mora, 0)]));
-            t.seq.push(Autoseg::linked(M, vec![AnchorRef::new(Level::Mora, 1)]));
+            t.seq
+                .push(Autoseg::linked(H, vec![AnchorRef::new(Level::Mora, 0)]));
+            t.seq
+                .push(Autoseg::linked(M, vec![AnchorRef::new(Level::Mora, 1)]));
         }
         let acts = shift(&w, TONE, 1, Ward::Rightward).unwrap();
         let w2 = commit(&w, &acts).unwrap();

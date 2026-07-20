@@ -22,7 +22,18 @@ enum Line {
     ScanHeader(ScanHead),
     SpelloutHeader,
     SpelloutEntry(SpelloutEntry),
+    BlockBoundary {
+        kind: BlockBoundary,
+        propagate: bool,
+        inline: Option<Stmt>,
+    },
     Stmt(Stmt),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockBoundary {
+    Then,
+    Else,
 }
 
 /// Spell-out 區塊內的一行。
@@ -64,10 +75,13 @@ fn atom() -> impl Parser<Tok, String, Error = Simple<Tok>> + Clone {
 
 /// 矩陣原子另容許 Lexurgy 式否定值 `!glot`。
 fn matrix_atom() -> impl Parser<Tok, String, Error = Simple<Tok>> + Clone {
-    just(Tok::Bang)
-        .or_not()
-        .then(atom())
-        .map(|(neg, atom)| if neg.is_some() { format!("!{atom}") } else { atom })
+    just(Tok::Bang).or_not().then(atom()).map(|(neg, atom)| {
+        if neg.is_some() {
+            format!("!{atom}")
+        } else {
+            atom
+        }
+    })
 }
 
 /// `[atom atom …]`
@@ -80,7 +94,10 @@ fn matrix() -> impl Parser<Tok, Vec<String>, Error = Simple<Tok>> + Clone {
 fn element() -> impl Parser<Tok, Element, Error = Simple<Tok>> + Clone {
     choice((
         matrix().map(Element::Matrix),
+        just(Tok::DoubleHash).to(Element::InterWordBoundary),
         just(Tok::Hash).to(Element::Boundary),
+        just(Tok::Plus).to(Element::StemBoundary),
+        just(Tok::DoublePipe).to(Element::PhraseBoundary),
         just(Tok::Dot).to(Element::SylBoundary),
         just(Tok::Star).to(Element::Star),
         just(Tok::At).ignore_then(ident()).map(Element::ClassRef),
@@ -236,8 +253,7 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
 
     let ordinal = just(Tok::LBrack)
         .ignore_then(
-            select! { Tok::Int(n) => OrdinalAst::Nth(n) }
-                .or(kw("first").to(OrdinalAst::First)),
+            select! { Tok::Int(n) => OrdinalAst::Nth(n) }.or(kw("first").to(OrdinalAst::First)),
         )
         .then_ignore(just(Tok::RBrack));
 
@@ -258,7 +274,9 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .then(rule_env().or_not())
         .map(|((from, to), env)| Stmt::Rewrite { from, to, env });
 
-    choice((stage, insert, dock, fill, merge, spread, shift, dominate, scan_assoc, rewrite))
+    choice((
+        stage, insert, dock, fill, merge, spread, shift, dominate, scan_assoc, rewrite,
+    ))
 }
 
 // ── 宣告 ──
@@ -267,7 +285,13 @@ fn decl() -> impl Parser<Tok, Decl, Error = Simple<Tok>> + Clone {
     let feature_value = just(Tok::Star)
         .or_not()
         .then(atom())
-        .map(|(default, value)| if default.is_some() { format!("*{value}") } else { value });
+        .map(|(default, value)| {
+            if default.is_some() {
+                format!("*{value}")
+            } else {
+                value
+            }
+        });
 
     let feature = kw("Feature")
         .ignore_then(ident())
@@ -301,7 +325,9 @@ fn decl() -> impl Parser<Tok, Decl, Error = Simple<Tok>> + Clone {
         .ignore_then(ident())
         .then(just(Tok::RepeatQuestion).or_not().map(|q| q.is_some()))
         .map(|(class, optional)| ParseTerm { class, optional });
-    let parse_alt = parse_term.separated_by(just(Tok::Colon).then(just(Tok::Colon))).at_least(1);
+    let parse_alt = parse_term
+        .separated_by(just(Tok::Colon).then(just(Tok::Colon)))
+        .at_least(1);
     let parse_decl = kw("Parse")
         .ignore_then(ident())
         .then_ignore(just(Tok::Colon))
@@ -390,7 +416,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
 
     let header_modifier = matrix()
         .map(|m| HeaderModifier::Filter(Selector(vec![Element::Matrix(m)])))
-        .or(kw("propagate").to(HeaderModifier::Propagate));
+        .or(choice((kw("propagate"), kw("Propagate"))).to(HeaderModifier::Propagate));
 
     let header = ident()
         .try_map(|s, span| {
@@ -420,13 +446,33 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
             }
         });
 
-    let spellout_header = kw("Spell-out").then(just(Tok::Colon)).to(Line::SpelloutHeader);
+    let spellout_header = kw("Spell-out")
+        .then(just(Tok::Colon))
+        .to(Line::SpelloutHeader);
+
+    let block_boundary = choice((
+        choice((kw("Then"), kw("then"))).to(BlockBoundary::Then),
+        choice((kw("Else"), kw("else"))).to(BlockBoundary::Else),
+    ))
+    .then(
+        choice((kw("propagate"), kw("Propagate")))
+            .or_not()
+            .map(|modifier| modifier.is_some()),
+    )
+    .then_ignore(just(Tok::Colon))
+    .then(stmt().or_not())
+    .map(|((kind, propagate), inline)| Line::BlockBoundary {
+        kind,
+        propagate,
+        inline,
+    });
 
     choice((
         decl().map(Line::Decl),
         scan_head().map(Line::ScanHeader),
         spellout_header,
         spellout_entry().map(Line::SpelloutEntry),
+        block_boundary,
         stmt().map(Line::Stmt),
         header,
     ))
@@ -462,16 +508,12 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 propagate,
                 inline,
             } => {
-                let mut stmts = Vec::new();
-                if let Some(s) = inline {
-                    stmts.push(s);
-                }
                 file.rules.push(RuleAst {
                     name,
                     scan: None,
                     filter,
                     propagate,
-                    stmts,
+                    body: RuleBlock::first(inline.into_iter().collect()),
                 });
             }
             Line::SpelloutHeader => {
@@ -498,11 +540,48 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                     scan: Some(head),
                     filter: None,
                     propagate: false,
-                    stmts: Vec::new(),
+                    body: RuleBlock::first(Vec::new()),
                 });
             }
+            Line::BlockBoundary {
+                kind,
+                propagate,
+                inline,
+            } => {
+                let Some(rule) = file.rules.last_mut() else {
+                    return Err(ParseError {
+                        line: lineno,
+                        msg: format!("{kind:?} outside of any rule"),
+                    });
+                };
+                if rule.scan.is_some() {
+                    return Err(ParseError {
+                        line: lineno,
+                        msg: format!("{kind:?} is not valid inside a Scan block"),
+                    });
+                }
+                let mixed = matches!(
+                    (&rule.body, kind),
+                    (RuleBlock::Sequential(_), BlockBoundary::Else)
+                        | (RuleBlock::FirstMatching(_), BlockBoundary::Then)
+                );
+                let accepted = match kind {
+                    BlockBoundary::Then => rule.body.start_then(inline, propagate),
+                    BlockBoundary::Else => rule.body.start_else(inline, propagate),
+                };
+                if !accepted {
+                    return Err(ParseError {
+                        line: lineno,
+                        msg: if mixed {
+                            "cannot mix Then: and Else: at one ungrouped block level".into()
+                        } else {
+                            format!("{kind:?} must follow a non-empty block")
+                        },
+                    });
+                }
+            }
             Line::Stmt(s) => match file.rules.last_mut() {
-                Some(r) => r.stmts.push(s),
+                Some(r) => r.body.push_statement(s),
                 None => {
                     return Err(ParseError {
                         line: lineno,
@@ -511,6 +590,12 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 }
             },
         }
+    }
+    if let Some(rule) = file.rules.iter().find(|rule| !rule.body.is_well_formed()) {
+        return Err(ParseError {
+            line: lines.len().max(1),
+            msg: format!("rule {:?} ends with an empty Then:/Else: block", rule.name),
+        });
     }
     Ok(file)
 }
@@ -522,6 +607,13 @@ mod tests {
 
     fn parse(src: &str) -> FileAst {
         parse_lines(&lex_lines(src).unwrap()).unwrap()
+    }
+
+    fn simultaneous(rule: &RuleAst) -> &[Stmt] {
+        match &rule.body {
+            RuleBlock::Simultaneous(statements) => statements,
+            other => panic!("expected simultaneous rule body, got {other:?}"),
+        }
     }
 
     #[test]
@@ -551,16 +643,16 @@ mod tests {
             "tonogenesis:\n    insert H floating near mora / onset&[-voice] _\n    insert L floating near mora / onset&[+voice] _\ndock-tone: dock tone&floating strategy nearest\n",
         );
         assert_eq!(f.rules.len(), 2);
-        assert_eq!(f.rules[0].stmts.len(), 2);
-        assert!(matches!(f.rules[0].stmts[0], Stmt::Insert { .. }));
-        assert!(matches!(f.rules[1].stmts[0], Stmt::Dock { .. }));
+        assert_eq!(simultaneous(&f.rules[0]).len(), 2);
+        assert!(matches!(simultaneous(&f.rules[0])[0], Stmt::Insert { .. }));
+        assert!(matches!(simultaneous(&f.rules[1])[0], Stmt::Dock { .. }));
     }
 
     #[test]
     fn parses_rewrite_and_stage_marker_p3_i14() {
         let f = parse("devoicing:\n    stage: word\n    [+voice]&onset => [-voice]\n");
-        assert_eq!(f.rules[0].stmts[0], Stmt::Stage("word".into()));
-        match &f.rules[0].stmts[1] {
+        assert_eq!(simultaneous(&f.rules[0])[0], Stmt::Stage("word".into()));
+        match &simultaneous(&f.rules[0])[1] {
             Stmt::Rewrite { from, to, env } => {
                 assert_eq!(
                     from.0[0].0[0].selector.0,
@@ -582,7 +674,7 @@ mod tests {
     #[test]
     fn parses_env_with_boundary() {
         let f = parse("final: [+voice] => [-voice] / _ #\n");
-        match &f.rules[0].stmts[0] {
+        match &simultaneous(&f.rules[0])[0] {
             Stmt::Rewrite { env: Some(e), .. } => {
                 assert!(e.negative.is_empty());
                 assert_eq!(e.positive.len(), 1);
@@ -599,7 +691,7 @@ mod tests {
     #[test]
     fn parses_spaced_deletion_and_exclusion_only_environment() {
         let f = parse("reduce:\n  [stop] [fric] => [aspir] * // _ #\n");
-        match &f.rules[0].stmts[0] {
+        match &simultaneous(&f.rules[0])[0] {
             Stmt::Rewrite { from, to, env } => {
                 assert_eq!(from.0[0].0.len(), 2);
                 assert_eq!(to.0[0].0.len(), 2);
@@ -611,6 +703,41 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_then_as_sequential_blocks_and_keeps_local_propagate() {
+        let file = parse("chain: a => b\nThen propagate:\n    b => c\nThen: c => d\n");
+        let RuleBlock::Sequential(steps) = &file.rules[0].body else {
+            panic!("expected sequential block")
+        };
+        assert_eq!(steps.len(), 3);
+        assert!(matches!(steps[0], RuleBlock::Simultaneous(_)));
+        assert!(matches!(steps[1], RuleBlock::Propagate(_)));
+        assert!(matches!(steps[2], RuleBlock::Simultaneous(_)));
+    }
+
+    #[test]
+    fn parses_else_as_first_matching_blocks() {
+        let file = parse("choice: a => b\nElse: u => o\nElse:\n    e => i\n");
+        let RuleBlock::FirstMatching(alternatives) = &file.rules[0].body else {
+            panic!("expected first-matching block")
+        };
+        assert_eq!(alternatives.len(), 3);
+        assert!(alternatives
+            .iter()
+            .all(|block| matches!(block, RuleBlock::Simultaneous(_))));
+    }
+
+    #[test]
+    fn rejects_flat_then_else_mixture_and_empty_tail() {
+        let mixed = lex_lines("bad: a => b\nThen: b => c\nElse: c => d\n").unwrap();
+        let error = parse_lines(&mixed).unwrap_err();
+        assert!(error.msg.contains("cannot mix Then: and Else:"));
+
+        let empty = lex_lines("bad: a => b\nElse:\n").unwrap();
+        let error = parse_lines(&empty).unwrap_err();
+        assert!(error.msg.contains("empty Then:/Else: block"));
     }
 
     #[test]

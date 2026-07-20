@@ -10,19 +10,19 @@ use tshiatun_core::repr::feature::FeatBits;
 use tshiatun_core::repr::intern::{SymId, ValId};
 use tshiatun_core::repr::melody::MelodyTier;
 use tshiatun_core::repr::prosody::Level;
+use tshiatun_core::repr::Env;
 use tshiatun_core::scan::{Enumerate, ScanDir, TickSel};
 use tshiatun_core::spellout::{FloatingPolicy, SpelloutSpec};
-use tshiatun_core::repr::Env;
 use tshiatun_core::strategy::{Pick, Strategy, TieBreak};
 use tshiatun_core::verbs::{
-    Domain, FieldValue, InsertProbe, OnConflict, SegPredicate, SegRepeat, SegPos,
+    Domain, FeatureVariable, FieldValue, InsertProbe, OnConflict, SegPos, SegPredicate, SegRepeat,
     SeqEnv, SeqEnvBranch, SeqOut, SeqPattern, SeqRewriteClause, SeqRewriteExpression, SeqTerm,
     SeqTermKind, Ward,
 };
 
 use crate::ast::*;
 
-/// 規則的層級錨定 stage(P3/I14;M0 內僅標記,無行為)。
+/// 規則的執行域：逐 stem、逐 prosodic word，或整個 phonological phrase。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
     Stem,
@@ -98,7 +98,7 @@ pub struct LoweredRule {
     pub name: String,
     pub stage: Stage,
     pub propagate: bool,
-    pub stmts: Vec<LoweredStmt>,
+    pub body: RuleBlock<LoweredStmt>,
 }
 
 /// 可執行程式:環境(interner/特徵/音素庫)+ tier 模板 + 規則序列。
@@ -235,6 +235,29 @@ fn register_opaque_literal_parts(env: &mut Env, text: &str, features: FeatBits) 
     }
 }
 
+/// Split qy's feature-variable prefix from its feature-field name. Traditional
+/// Greek variables are accepted directly. ASCII `\a\`, `\b\`, and `\g\`
+/// canonicalize to α, β, and γ; every other `\<letter>\` remains an independent
+/// identity so the notation can grow without another grammar change.
+fn feature_variable(raw: &str) -> Option<(char, &str)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() > 3 && bytes[0] == b'\\' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'\\' {
+        let ascii = (bytes[1] as char).to_ascii_lowercase();
+        let id = match ascii {
+            'a' => 'α',
+            'b' => 'β',
+            'g' => 'γ',
+            other => other,
+        };
+        return Some((id, &raw[3..]));
+    }
+
+    let mut chars = raw.chars();
+    let id = chars.next()?;
+    (('\u{03b1}'..='\u{03c9}').contains(&id) && !chars.as_str().is_empty())
+        .then_some((id, chars.as_str()))
+}
+
 fn lower_predicate(
     env: &Env,
     names: &FeatNames,
@@ -251,12 +274,12 @@ fn lower_predicate(
         match element {
             Element::Matrix(atoms) => {
                 for raw in atoms {
-                    if let Some(field) = raw.strip_prefix('α') {
+                    if let Some((id, field)) = feature_variable(raw) {
                         let mask = *names
                             .fields
                             .get(field)
                             .ok_or_else(|| LowerError::UnknownName(field.to_owned()))?;
-                        pred.vars.push(mask);
+                        pred.vars.push(FeatureVariable { id, mask });
                         continue;
                     }
                     let (negated, name) = raw
@@ -316,6 +339,9 @@ fn lower_seq_pattern(
         };
         let kind = match term.selector.0.as_slice() {
             [Element::Boundary] => SeqTermKind::Boundary,
+            [Element::InterWordBoundary] => SeqTermKind::InterWordBoundary,
+            [Element::StemBoundary] => SeqTermKind::StemBoundary,
+            [Element::PhraseBoundary] => SeqTermKind::PhraseBoundary,
             [Element::SylBoundary] => SeqTermKind::SylBoundary,
             [Element::Named(name)] if name != "onset" && name != "coda" => {
                 let symbols = literal_sequence(env, name)
@@ -332,16 +358,14 @@ fn lower_seq_pattern(
                     )?)
                 }
             }
-            _ => SeqTermKind::Segment(lower_predicate(
-                env,
-                names,
-                classes,
-                &term.selector,
-                rule,
-            )?),
+            _ => SeqTermKind::Segment(lower_predicate(env, names, classes, &term.selector, rule)?),
         };
         if !matches!(kind, SeqTermKind::Segment(_) | SeqTermKind::Literal(_))
-            && repeat != (SegRepeat { min: 1, max: Some(1) })
+            && repeat
+                != (SegRepeat {
+                    min: 1,
+                    max: Some(1),
+                })
         {
             return Err(LowerError::Unsupported {
                 rule: rule.to_owned(),
@@ -379,12 +403,12 @@ fn lower_seq_output(
             [Element::Matrix(atoms)] => {
                 let mut fields = Vec::new();
                 for raw in atoms {
-                    if let Some(field) = raw.strip_prefix('α') {
+                    if let Some((id, field)) = feature_variable(raw) {
                         let mask = *names
                             .fields
                             .get(field)
                             .ok_or_else(|| LowerError::UnknownName(field.to_owned()))?;
-                        fields.push(FieldValue::Variable { mask });
+                        fields.push(FieldValue::Variable(FeatureVariable { id, mask }));
                     } else if raw.starts_with('!') {
                         return Err(LowerError::Unsupported {
                             rule: rule.to_owned(),
@@ -427,7 +451,11 @@ fn validate_literal_output_capacity(
         let width = match &term.kind {
             SeqTermKind::Segment(_) => 1,
             SeqTermKind::Literal(symbols) => symbols.len(),
-            SeqTermKind::Boundary | SeqTermKind::SylBoundary => 0,
+            SeqTermKind::Boundary
+            | SeqTermKind::InterWordBoundary
+            | SeqTermKind::StemBoundary
+            | SeqTermKind::PhraseBoundary
+            | SeqTermKind::SylBoundary => 0,
         };
         // A zero-occurrence optional match emits nothing. For every nonempty match,
         // at least max(min, 1) repetitions are present.
@@ -499,8 +527,12 @@ fn lower_seq_env(
 }
 
 fn single_selector(pattern: &PatternAlternatives) -> Option<&Selector> {
-    let [alternative] = pattern.0.as_slice() else { return None };
-    let [term] = alternative.0.as_slice() else { return None };
+    let [alternative] = pattern.0.as_slice() else {
+        return None;
+    };
+    let [term] = alternative.0.as_slice() else {
+        return None;
+    };
     (term.repeat == Repeat::ONE).then_some(&term.selector)
 }
 
@@ -645,7 +677,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     }
     let mut opaque_literals = Vec::new();
     for rule in file.rules.iter().filter(|rule| rule.scan.is_none()) {
-        for statement in &rule.stmts {
+        for statement in rule.body.statements() {
             if let Stmt::Rewrite {
                 from,
                 to,
@@ -681,9 +713,10 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     // 旋律值 → (tier, val) 反查
     let find_val = |env: &Env, tiers: &[MelodyTier], name: &str| -> Option<(SymId, ValId)> {
         let vid = tiers.iter().find_map(|t| {
-            t.alphabet.iter().copied().find(|v| {
-                env.vals.resolve(*v) == Some(name)
-            })
+            t.alphabet
+                .iter()
+                .copied()
+                .find(|v| env.vals.resolve(*v) == Some(name))
         })?;
         let tier = tiers
             .iter()
@@ -699,7 +732,9 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     };
 
     // 矩陣 → (合併位集, [(mask, value)] 逐原子)
-    let matrix_bits = |names: &FeatNames, atoms: &[String]| -> Result<(FeatBits, Vec<(FeatBits, FeatBits)>), LowerError> {
+    let matrix_bits = |names: &FeatNames,
+                       atoms: &[String]|
+     -> Result<(FeatBits, Vec<(FeatBits, FeatBits)>), LowerError> {
         let mut all = FeatBits::EMPTY;
         let mut subs = Vec::new();
         for a in atoms {
@@ -743,7 +778,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                 Some("all") => Enumerate::All,
                 Some(o) => return Err(unsupported(&format!("Scan over {o:?}"))),
             };
-            for (k, st) in r.stmts.iter().enumerate() {
+            for (k, st) in r.body.statements().enumerate() {
                 let lowered = match st {
                     Stmt::ScanAssociate {
                         val,
@@ -783,8 +818,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                         )
                         .ok_or_else(|| unsupported("scan rewrite from"))?;
                         let t2 = single(
-                            single_selector(to)
-                                .ok_or_else(|| unsupported("scan rewrite to"))?,
+                            single_selector(to).ok_or_else(|| unsupported("scan rewrite to"))?,
                         )
                         .ok_or_else(|| unsupported("scan rewrite to"))?;
                         let (ft, fv) = find_val(&env, &tiers, &f)
@@ -797,7 +831,8 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                         let pre = match e {
                             None => None,
                             Some(RuleEnv { positive, negative })
-                                if negative.is_empty() && positive.len() == 1 => {
+                                if negative.is_empty() && positive.len() == 1 =>
+                            {
                                 let branch = &positive[0];
                                 let p = branch
                                     .pre
@@ -811,9 +846,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                                     .ok_or_else(|| unsupported("scan env form"))?;
                                 Some(
                                     find_val(&env, &tiers, &pn)
-                                        .ok_or_else(|| {
-                                            LowerError::UnknownMelodyValue(pn.clone())
-                                        })?
+                                        .ok_or_else(|| LowerError::UnknownMelodyValue(pn.clone()))?
                                         .1,
                                 )
                             }
@@ -835,294 +868,323 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                     name: format!("{}#{}", r.name, k + 1),
                     stage: Stage::default(),
                     propagate: false,
-                    stmts: vec![lowered],
+                    body: RuleBlock::first(vec![lowered]),
                 });
             }
             continue;
         }
-        let mut stage = Stage::default();
-        let mut stmts = Vec::new();
-        let mut sequence_expressions = Vec::new();
+        let mut declared_stage = None;
+        for statement in r.body.statements() {
+            let Stmt::Stage(level) = statement else {
+                continue;
+            };
+            let next = match level.as_str() {
+                "stem" => Stage::Stem,
+                "word" => Stage::Word,
+                "phrase" => Stage::Phrase,
+                other => return Err(LowerError::BadStage(other.to_owned())),
+            };
+            if declared_stage.is_some_and(|stage| stage != next) {
+                return Err(unsupported("conflicting stage markers in one rule block"));
+            }
+            declared_stage = Some(next);
+        }
+        let stage = declared_stage.unwrap_or_default();
         let rule_filter = r
             .filter
             .as_ref()
             .map(|selector| lower_predicate(&env, &names, &classes, selector, &r.name))
             .transpose()?;
-        for s in &r.stmts {
-            match s {
-                Stmt::Stage(l) => {
-                    stage = match l.as_str() {
-                        "stem" => Stage::Stem,
-                        "word" => Stage::Word,
-                        "phrase" => Stage::Phrase,
-                        other => return Err(LowerError::BadStage(other.to_owned())),
-                    };
-                }
-                Stmt::Insert { val, near, env: e } => {
-                    let (tier, vid) = find_val(&env, &tiers, val)
-                        .ok_or_else(|| LowerError::UnknownMelodyValue(val.clone()))?;
-                    if let Some(n) = near {
-                        let anchor = tiers.iter().find(|t| t.name == tier).map(|t| t.anchor);
-                        if level_of(n) != anchor {
-                            return Err(unsupported("`near` level differing from tier anchor"));
-                        }
-                    }
-                    // 環境:`/ onset&[矩陣] _`(Onset 探測)或 `/ [矩陣] _`(錨點內容探測)
-                    let mut test = FeatBits::EMPTY;
-                    let mut probe = InsertProbe::AnchorContent;
-                    match e {
-                        None => {}
-                        Some(RuleEnv { positive, negative })
-                            if negative.is_empty() && positive.len() == 1 => {
-                            let branch = &positive[0];
-                            let pre = branch
-                                .pre
-                                .as_ref()
-                                .filter(|_| branch.post.is_none())
-                                .ok_or_else(|| unsupported("insert env shape"))?;
-                            let [term] = pre.0.as_slice() else {
-                                return Err(unsupported("insert env shape"));
-                            };
-                            if term.repeat != Repeat::ONE {
-                                return Err(unsupported("insert env repeater"));
+        let mut lower_leaf = |source_statements: &[Stmt]| {
+            let mut stmts = Vec::new();
+            let mut sequence_expressions = Vec::new();
+            for s in source_statements {
+                match s {
+                    Stmt::Stage(_) => {}
+                    Stmt::Insert { val, near, env: e } => {
+                        let (tier, vid) = find_val(&env, &tiers, val)
+                            .ok_or_else(|| LowerError::UnknownMelodyValue(val.clone()))?;
+                        if let Some(n) = near {
+                            let anchor = tiers.iter().find(|t| t.name == tier).map(|t| t.anchor);
+                            if level_of(n) != anchor {
+                                return Err(unsupported("`near` level differing from tier anchor"));
                             }
-                            for el in &term.selector.0 {
-                                match el {
-                                    Element::Named(n) if n == "onset" => {
-                                        probe = InsertProbe::Onset
-                                    }
-                                    Element::Matrix(atoms) => {
-                                        test = test.union(matrix_bits(&names, atoms)?.0)
-                                    }
-                                    other => {
-                                        return Err(unsupported(&format!(
-                                            "insert env element {other:?}"
-                                        )))
+                        }
+                        // 環境:`/ onset&[矩陣] _`(Onset 探測)或 `/ [矩陣] _`(錨點內容探測)
+                        let mut test = FeatBits::EMPTY;
+                        let mut probe = InsertProbe::AnchorContent;
+                        match e {
+                            None => {}
+                            Some(RuleEnv { positive, negative })
+                                if negative.is_empty() && positive.len() == 1 =>
+                            {
+                                let branch = &positive[0];
+                                let pre = branch
+                                    .pre
+                                    .as_ref()
+                                    .filter(|_| branch.post.is_none())
+                                    .ok_or_else(|| unsupported("insert env shape"))?;
+                                let [term] = pre.0.as_slice() else {
+                                    return Err(unsupported("insert env shape"));
+                                };
+                                if term.repeat != Repeat::ONE {
+                                    return Err(unsupported("insert env repeater"));
+                                }
+                                for el in &term.selector.0 {
+                                    match el {
+                                        Element::Named(n) if n == "onset" => {
+                                            probe = InsertProbe::Onset
+                                        }
+                                        Element::Matrix(atoms) => {
+                                            test = test.union(matrix_bits(&names, atoms)?.0)
+                                        }
+                                        other => {
+                                            return Err(unsupported(&format!(
+                                                "insert env element {other:?}"
+                                            )))
+                                        }
                                     }
                                 }
                             }
+                            Some(_) => return Err(unsupported("insert env shape")),
                         }
-                        Some(_) => return Err(unsupported("insert env shape")),
-                    }
-                    stmts.push(LoweredStmt::InsertFloatingNear {
-                        tier,
-                        val: vid,
-                        test,
-                        probe,
-                    });
-                }
-                Stmt::Dock {
-                    sel,
-                    strategy,
-                    tiebreak,
-                } => {
-                    // sel 必須形如 `tier&floating`
-                    let mut tier = None;
-                    for el in &sel.0 {
-                        match el {
-                            Element::Named(n) => {
-                                tier = find_tier(&env, &tiers, n);
-                            }
-                            Element::Floating => {}
-                            other => return Err(unsupported(&format!("dock selector {other:?}"))),
-                        }
-                    }
-                    let tier = tier.ok_or_else(|| unsupported("dock without tier name"))?;
-                    let pick = match strategy.as_str() {
-                        "nearest" => Pick::Nearest,
-                        "leftmost" => Pick::Leftmost,
-                        "rightmost" => Pick::Rightmost,
-                        other => return Err(unsupported(&format!("strategy {other:?}"))), // 自定義註冊:步驟 5+
-                    };
-                    let tb = match tiebreak.as_deref() {
-                        None | Some("prefer-left") => TieBreak::PreferLeft,
-                        Some("prefer-right") => TieBreak::PreferRight,
-                        Some(other) => return Err(unsupported(&format!("tiebreak {other:?}"))),
-                    };
-                    stmts.push(LoweredStmt::Dock {
-                        tier,
-                        strategy: Strategy { pick, tiebreak: tb },
-                    });
-                }
-                Stmt::Fill { tier, val, within } => {
-                    if let Some(wb) = within {
-                        if wb != "pword" {
-                            return Err(unsupported("fill within other than pword"));
-                        }
-                    }
-                    let t = find_tier(&env, &tiers, tier)
-                        .ok_or_else(|| LowerError::UnknownName(tier.clone()))?;
-                    let (vt, vid) = find_val(&env, &tiers, val)
-                        .ok_or_else(|| LowerError::UnknownMelodyValue(val.clone()))?;
-                    if vt != t {
-                        return Err(unsupported("fill value not in tier alphabet"));
-                    }
-                    stmts.push(LoweredStmt::Fill { tier: t, val: vid });
-                }
-                Stmt::MergeAdjacentEqual => {
-                    // M0:單 tier 檔案;多 tier 時需受詞消歧(D26),暫取唯一 tier
-                    let t = tiers
-                        .first()
-                        .map(|t| t.name)
-                        .ok_or_else(|| unsupported("merge without any melody tier"))?;
-                    if tiers.len() > 1 {
-                        return Err(unsupported("merge with multiple tiers (needs selector)"));
-                    }
-                    stmts.push(LoweredStmt::MergeAdjacentEqual { tier: t });
-                }
-                Stmt::Spread {
-                    val,
-                    ward,
-                    blocked_by,
-                    within,
-                    through,
-                    on_conflict,
-                } => {
-                    let (tier, vid) = find_val(&env, &tiers, val)
-                        .ok_or_else(|| LowerError::UnknownMelodyValue(val.clone()))?;
-                    let ward = ward_of(ward).ok_or_else(|| unsupported("spread ward"))?;
-                    let blocked = match blocked_by {
-                        None => None,
-                        Some(sel) => match sel.0.as_slice() {
-                            [Element::Matrix(atoms)] => Some(matrix_bits(&names, atoms)?.0),
-                            other => {
-                                return Err(unsupported(&format!("blocked-by {other:?}")))
-                            }
-                        },
-                    };
-                    let within = match within.as_deref() {
-                        None | Some("pword") => Domain::Pword,
-                        Some("stem") => Domain::Stem,
-                        Some(other) => return Err(unsupported(&format!("within {other:?}"))),
-                    };
-                    let on_conflict = match on_conflict.as_deref() {
-                        None | Some("stop") => OnConflict::Stop,
-                        Some(v) => {
-                            let (vt, vv) = find_val(&env, &tiers, v)
-                                .ok_or_else(|| LowerError::UnknownMelodyValue(v.to_owned()))?;
-                            if vt != tier {
-                                return Err(unsupported("on-conflict value not in tier"));
-                            }
-                            OnConflict::Value(vv)
-                        }
-                    };
-                    stmts.push(LoweredStmt::Spread {
-                        tier,
-                        val: vid,
-                        ward,
-                        blocked_by: blocked,
-                        within,
-                        through: *through,
-                        on_conflict,
-                    });
-                }
-                Stmt::Shift { n, unit, ward } => {
-                    let t = tiers.first().ok_or_else(|| unsupported("shift without tier"))?;
-                    if tiers.len() > 1 {
-                        return Err(unsupported("shift with multiple tiers (needs selector)"));
-                    }
-                    if level_of(unit) != Some(t.anchor) {
-                        return Err(unsupported("shift unit differing from tier anchor"));
-                    }
-                    let ward = match ward_of(ward) {
-                        Some(w @ (Ward::Leftward | Ward::Rightward)) => w,
-                        _ => return Err(unsupported("shift ward (leftward|rightward only)")),
-                    };
-                    stmts.push(LoweredStmt::Shift {
-                        tier: t.name,
-                        n: *n,
-                        ward,
-                    });
-                }
-                Stmt::Dominate { sel, target, ward } => {
-                    // sel 形:`<level>&empty`
-                    let mut lvl = None;
-                    let mut saw_empty = false;
-                    for el in &sel.0 {
-                        match el {
-                            Element::LevelRef(l) => lvl = level_of(l),
-                            Element::Named(n) if n == "empty" => saw_empty = true,
-                            other => {
-                                return Err(unsupported(&format!("dominate selector {other:?}")))
-                            }
-                        }
-                    }
-                    let level = lvl.ok_or_else(|| unsupported("dominate without <level>"))?;
-                    if !saw_empty {
-                        return Err(unsupported("dominate without &empty (M0 repair form)"));
-                    }
-                    // target 形:`@class`
-                    let class = match target.0.as_slice() {
-                        [Element::ClassRef(c)] => classes
-                            .get(c)
-                            .cloned()
-                            .ok_or_else(|| LowerError::UnknownName(c.clone()))?,
-                        other => return Err(unsupported(&format!("dominate target {other:?}"))),
-                    };
-                    let ward = match ward_of(ward) {
-                        Some(w @ (Ward::Leftward | Ward::Rightward)) => w,
-                        _ => return Err(unsupported("dominate ward (leftward|rightward only)")),
-                    };
-                    stmts.push(LoweredStmt::DominateEmpty { level, class, ward });
-                }
-                Stmt::ScanAssociate { .. } => {
-                    return Err(unsupported("associate with ordinal outside Scan block (D16)"))
-                }
-                Stmt::Rewrite { from, to, env: e } => {
-                    let pairs: Vec<(&Pattern, &Pattern)> = if from.0.len() == to.0.len() {
-                        from.0.iter().zip(&to.0).collect()
-                    } else if to.0.len() == 1 {
-                        from.0.iter().map(|input| (input, &to.0[0])).collect()
-                    } else {
-                        return Err(unsupported("mismatched rewrite alternative counts"));
-                    };
-                    let seq_env = lower_seq_env(&env, &names, &classes, e.as_ref(), &r.name)?;
-                    let mut alternatives = Vec::new();
-                    for (input, output) in pairs {
-                        let input = lower_seq_pattern(&env, &names, &classes, input, &r.name)?;
-                        let output = lower_seq_output(&env, &names, output, &r.name)?;
-                        if input.0.len() != output.len() {
-                            return Err(unsupported("mismatched rewrite sequence lengths"));
-                        }
-                        if rule_filter.is_some()
-                            && input
-                                .0
-                                .iter()
-                                .any(|term| matches!(term.kind, SeqTermKind::Literal(_)))
-                        {
-                            return Err(unsupported(
-                                "multi-segment literal in filtered rule input",
-                            ));
-                        }
-                        validate_literal_output_capacity(&input, &output, &r.name)?;
-                        alternatives.push(SeqRewriteClause {
-                            input,
-                            output,
-                            env: seq_env.clone(),
+                        stmts.push(LoweredStmt::InsertFloatingNear {
+                            tier,
+                            val: vid,
+                            test,
+                            probe,
                         });
                     }
-                    sequence_expressions.push(SeqRewriteExpression { alternatives });
+                    Stmt::Dock {
+                        sel,
+                        strategy,
+                        tiebreak,
+                    } => {
+                        // sel 必須形如 `tier&floating`
+                        let mut tier = None;
+                        for el in &sel.0 {
+                            match el {
+                                Element::Named(n) => {
+                                    tier = find_tier(&env, &tiers, n);
+                                }
+                                Element::Floating => {}
+                                other => {
+                                    return Err(unsupported(&format!("dock selector {other:?}")))
+                                }
+                            }
+                        }
+                        let tier = tier.ok_or_else(|| unsupported("dock without tier name"))?;
+                        let pick = match strategy.as_str() {
+                            "nearest" => Pick::Nearest,
+                            "leftmost" => Pick::Leftmost,
+                            "rightmost" => Pick::Rightmost,
+                            other => return Err(unsupported(&format!("strategy {other:?}"))), // 自定義註冊:步驟 5+
+                        };
+                        let tb = match tiebreak.as_deref() {
+                            None | Some("prefer-left") => TieBreak::PreferLeft,
+                            Some("prefer-right") => TieBreak::PreferRight,
+                            Some(other) => return Err(unsupported(&format!("tiebreak {other:?}"))),
+                        };
+                        stmts.push(LoweredStmt::Dock {
+                            tier,
+                            strategy: Strategy { pick, tiebreak: tb },
+                        });
+                    }
+                    Stmt::Fill { tier, val, within } => {
+                        if let Some(wb) = within {
+                            if wb != "pword" {
+                                return Err(unsupported("fill within other than pword"));
+                            }
+                        }
+                        let t = find_tier(&env, &tiers, tier)
+                            .ok_or_else(|| LowerError::UnknownName(tier.clone()))?;
+                        let (vt, vid) = find_val(&env, &tiers, val)
+                            .ok_or_else(|| LowerError::UnknownMelodyValue(val.clone()))?;
+                        if vt != t {
+                            return Err(unsupported("fill value not in tier alphabet"));
+                        }
+                        stmts.push(LoweredStmt::Fill { tier: t, val: vid });
+                    }
+                    Stmt::MergeAdjacentEqual => {
+                        // M0:單 tier 檔案;多 tier 時需受詞消歧(D26),暫取唯一 tier
+                        let t = tiers
+                            .first()
+                            .map(|t| t.name)
+                            .ok_or_else(|| unsupported("merge without any melody tier"))?;
+                        if tiers.len() > 1 {
+                            return Err(unsupported("merge with multiple tiers (needs selector)"));
+                        }
+                        stmts.push(LoweredStmt::MergeAdjacentEqual { tier: t });
+                    }
+                    Stmt::Spread {
+                        val,
+                        ward,
+                        blocked_by,
+                        within,
+                        through,
+                        on_conflict,
+                    } => {
+                        let (tier, vid) = find_val(&env, &tiers, val)
+                            .ok_or_else(|| LowerError::UnknownMelodyValue(val.clone()))?;
+                        let ward = ward_of(ward).ok_or_else(|| unsupported("spread ward"))?;
+                        let blocked = match blocked_by {
+                            None => None,
+                            Some(sel) => match sel.0.as_slice() {
+                                [Element::Matrix(atoms)] => Some(matrix_bits(&names, atoms)?.0),
+                                other => return Err(unsupported(&format!("blocked-by {other:?}"))),
+                            },
+                        };
+                        let within = match within.as_deref() {
+                            None | Some("pword") => Domain::Pword,
+                            Some("stem") => Domain::Stem,
+                            Some(other) => return Err(unsupported(&format!("within {other:?}"))),
+                        };
+                        let on_conflict = match on_conflict.as_deref() {
+                            None | Some("stop") => OnConflict::Stop,
+                            Some(v) => {
+                                let (vt, vv) = find_val(&env, &tiers, v)
+                                    .ok_or_else(|| LowerError::UnknownMelodyValue(v.to_owned()))?;
+                                if vt != tier {
+                                    return Err(unsupported("on-conflict value not in tier"));
+                                }
+                                OnConflict::Value(vv)
+                            }
+                        };
+                        stmts.push(LoweredStmt::Spread {
+                            tier,
+                            val: vid,
+                            ward,
+                            blocked_by: blocked,
+                            within,
+                            through: *through,
+                            on_conflict,
+                        });
+                    }
+                    Stmt::Shift { n, unit, ward } => {
+                        let t = tiers
+                            .first()
+                            .ok_or_else(|| unsupported("shift without tier"))?;
+                        if tiers.len() > 1 {
+                            return Err(unsupported("shift with multiple tiers (needs selector)"));
+                        }
+                        if level_of(unit) != Some(t.anchor) {
+                            return Err(unsupported("shift unit differing from tier anchor"));
+                        }
+                        let ward = match ward_of(ward) {
+                            Some(w @ (Ward::Leftward | Ward::Rightward)) => w,
+                            _ => return Err(unsupported("shift ward (leftward|rightward only)")),
+                        };
+                        stmts.push(LoweredStmt::Shift {
+                            tier: t.name,
+                            n: *n,
+                            ward,
+                        });
+                    }
+                    Stmt::Dominate { sel, target, ward } => {
+                        // sel 形:`<level>&empty`
+                        let mut lvl = None;
+                        let mut saw_empty = false;
+                        for el in &sel.0 {
+                            match el {
+                                Element::LevelRef(l) => lvl = level_of(l),
+                                Element::Named(n) if n == "empty" => saw_empty = true,
+                                other => {
+                                    return Err(unsupported(&format!(
+                                        "dominate selector {other:?}"
+                                    )))
+                                }
+                            }
+                        }
+                        let level = lvl.ok_or_else(|| unsupported("dominate without <level>"))?;
+                        if !saw_empty {
+                            return Err(unsupported("dominate without &empty (M0 repair form)"));
+                        }
+                        // target 形:`@class`
+                        let class = match target.0.as_slice() {
+                            [Element::ClassRef(c)] => classes
+                                .get(c)
+                                .cloned()
+                                .ok_or_else(|| LowerError::UnknownName(c.clone()))?,
+                            other => {
+                                return Err(unsupported(&format!("dominate target {other:?}")))
+                            }
+                        };
+                        let ward = match ward_of(ward) {
+                            Some(w @ (Ward::Leftward | Ward::Rightward)) => w,
+                            _ => {
+                                return Err(unsupported("dominate ward (leftward|rightward only)"))
+                            }
+                        };
+                        stmts.push(LoweredStmt::DominateEmpty { level, class, ward });
+                    }
+                    Stmt::ScanAssociate { .. } => {
+                        return Err(unsupported(
+                            "associate with ordinal outside Scan block (D16)",
+                        ))
+                    }
+                    Stmt::Rewrite { from, to, env: e } => {
+                        let pairs: Vec<(&Pattern, &Pattern)> = if from.0.len() == to.0.len() {
+                            from.0.iter().zip(&to.0).collect()
+                        } else if to.0.len() == 1 {
+                            from.0.iter().map(|input| (input, &to.0[0])).collect()
+                        } else {
+                            return Err(unsupported("mismatched rewrite alternative counts"));
+                        };
+                        let seq_env = lower_seq_env(&env, &names, &classes, e.as_ref(), &r.name)?;
+                        let mut alternatives = Vec::new();
+                        for (input, output) in pairs {
+                            let input = lower_seq_pattern(&env, &names, &classes, input, &r.name)?;
+                            let output = lower_seq_output(&env, &names, output, &r.name)?;
+                            if input.0.len() != output.len() {
+                                return Err(unsupported("mismatched rewrite sequence lengths"));
+                            }
+                            if rule_filter.is_some()
+                                && input
+                                    .0
+                                    .iter()
+                                    .any(|term| matches!(term.kind, SeqTermKind::Literal(_)))
+                            {
+                                return Err(unsupported(
+                                    "multi-segment literal in filtered rule input",
+                                ));
+                            }
+                            validate_literal_output_capacity(&input, &output, &r.name)?;
+                            alternatives.push(SeqRewriteClause {
+                                input,
+                                output,
+                                env: seq_env.clone(),
+                            });
+                        }
+                        sequence_expressions.push(SeqRewriteExpression { alternatives });
+                    }
                 }
             }
-        }
-        if !sequence_expressions.is_empty() {
-            stmts.push(LoweredStmt::SequenceRewrite {
-                expressions: sequence_expressions,
-                filter: rule_filter,
-            });
-        }
+            if !sequence_expressions.is_empty() {
+                stmts.push(LoweredStmt::SequenceRewrite {
+                    expressions: sequence_expressions,
+                    filter: rule_filter.clone(),
+                });
+            }
+            if stmts.is_empty() {
+                return Err(unsupported("block contains no executable expressions"));
+            }
+            Ok(stmts)
+        };
+        let body = r.body.try_map(&mut lower_leaf)?;
         rules.push(LoweredRule {
             name: r.name.clone(),
             stage,
             propagate: r.propagate,
-            stmts,
+            body,
         });
     }
 
     // ── Parse 宣告(D24 子集;需 classes 已齊)──
     let mut parse_cfg: Option<ParseCfg> = None;
     for d in &file.decls {
-        let Decl::Parse { level, alts } = d else { continue };
+        let Decl::Parse { level, alts } = d else {
+            continue;
+        };
         let cfg = parse_cfg.get_or_insert_with(ParseCfg::default);
         let cls = |name: &str| -> Result<Vec<SymId>, LowerError> {
             classes

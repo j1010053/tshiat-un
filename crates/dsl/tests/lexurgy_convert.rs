@@ -1,7 +1,8 @@
 use tshiatun_dsl::lexurgy::{
     convert_lsc, ConversionOptions, DeferredHandling, DeferredKind, DiagnosticSeverity,
 };
-use tshiatun_dsl::{build_word, compile, run_program};
+use tshiatun_dsl::lower::Stage;
+use tshiatun_dsl::{build_phrase, build_word, compile, run_program, surface_phrase};
 
 #[test]
 fn converts_word_edges_and_matrix_feature_variables_lexically() {
@@ -13,6 +14,92 @@ fn converts_word_edges_and_matrix_feature_variables_lexically() {
         "assimilation:\n    [nas] => [αPlace] / # _ [cons αPlace]\n"
     );
     assert!(converted.diagnostics.is_empty());
+}
+
+#[test]
+fn converts_between_word_environment_to_double_hash() {
+    let source = "sandhi:\n    n => m / _ $$ p\n";
+    let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
+
+    assert_eq!(
+        converted.output,
+        "sandhi:\n    stage: phrase\n    n => m / _ ## p\n"
+    );
+    assert!(converted.diagnostics.is_empty());
+    assert_eq!(
+        compile(&converted.output).unwrap().rules[0].stage,
+        Stage::Phrase
+    );
+}
+
+#[test]
+fn converted_between_word_environment_runs_end_to_end() {
+    let source = concat!(
+        "Symbol a\n",
+        "Symbol n\n",
+        "Symbol m\n",
+        "Symbol p\n",
+        "Class vowel {a}\n",
+        "sandhi:\n",
+        "    n => m / _ $$ p\n",
+    );
+    let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
+    let program = compile(&converted.output).unwrap();
+    let phrase = build_phrase(&program, "an pa").unwrap();
+    let steps = run_program(&program, phrase).unwrap();
+
+    assert_eq!(
+        surface_phrase(&program, &steps.last().unwrap().word).unwrap(),
+        "am pa"
+    );
+}
+
+#[test]
+fn injects_phrase_stage_only_once_for_a_multi_expression_rule() {
+    let source = concat!(
+        "Symbol a\n",
+        "Symbol n\n",
+        "Symbol m\n",
+        "Symbol p\n",
+        "Symbol b\n",
+        "Class vowel {a}\n",
+        "sandhi:\n",
+        "    n p => b p\n",
+        "    n => m / _ $$ p\n",
+    );
+    let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
+
+    assert_eq!(converted.output.matches("stage: phrase").count(), 1);
+    assert!(converted
+        .output
+        .contains("sandhi:\n    stage: phrase\n    n p => b p\n    n => m / _ ## p\n"));
+
+    let program = compile(&converted.output).unwrap();
+    assert_eq!(program.rules.len(), 1);
+    let phrase = build_phrase(&program, "an pa").unwrap();
+    let steps = run_program(&program, phrase).unwrap();
+    assert_eq!(
+        surface_phrase(&program, &steps.last().unwrap().word).unwrap(),
+        "am pa",
+        "the ordinary expression must not cross the word seam"
+    );
+}
+
+#[test]
+fn defers_repeated_between_word_environment_until_zero_width_repeat_is_supported() {
+    let source = "optional-sandhi:\n    n => m / _ $$? p\n";
+    let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
+
+    assert_eq!(converted.diagnostics.len(), 1);
+    assert_eq!(
+        converted.diagnostics[0].kind,
+        DeferredKind::UnsupportedSyntax
+    );
+    assert!(!converted.output.contains("stage: phrase"));
+    assert!(!converted.output.contains("##?"));
+    assert!(converted
+        .output
+        .contains("lexurgy-deferred unsupported syntax"));
 }
 
 #[test]
@@ -67,7 +154,54 @@ fn supported_conversion_is_valid_qy() {
     let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
 
     assert!(converted.diagnostics.is_empty());
-    compile(&converted.output).expect("supported conversion must compile as qy");
+    let program = compile(&converted.output).expect("supported conversion must compile as qy");
+    let word = build_word(&program, "pta").expect("converted inventory should parse the input");
+    let steps = run_program(&program, word).expect("converted rule should execute");
+
+    assert_eq!(
+        surface_phrase(&program, &steps.last().expect("one rule").word).unwrap(),
+        "tta"
+    );
+}
+
+#[test]
+fn defers_all_unsupported_top_level_modifiers_case_insensitively() {
+    let source = concat!(
+        "Symbol a\n",
+        "Class vowel {a}\n",
+        "sweep-one LTR:\n",
+        "    a => a\n",
+        "sweep-two Rtl:\n",
+        "    a => a\n",
+        "saved Defer:\n",
+        "    a => a\n",
+        "persistent Cleanup:\n",
+        "    a => a\n",
+        "element-filter @vowel:\n",
+        "    a => a\n",
+    );
+    let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
+
+    assert_eq!(converted.diagnostics.len(), 5);
+    assert!(converted
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.kind == DeferredKind::UnsupportedSyntax));
+    for header in [
+        "sweep-one LTR:",
+        "sweep-two Rtl:",
+        "saved Defer:",
+        "persistent Cleanup:",
+        "element-filter @vowel:",
+    ] {
+        assert!(!converted.output.lines().any(|line| line == header));
+    }
+    compile(&converted.output).unwrap_or_else(|error| {
+        panic!(
+            "deferred modifiers must leave valid qy output: {error}\n{}",
+            converted.output
+        )
+    });
 }
 
 #[test]

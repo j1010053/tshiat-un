@@ -2,7 +2,7 @@
 //!
 //! 現階段:(1) .wli 詞表讀取器;(2) .lsc 規則行分類器——把社群規則檔逐行分為
 //! 「M0 子集可匯入 / 白名單機制(corpus/whitelist.md)」,對社群檔案跑分類統計
-//! 作為結構確認。比對執行結果留 M2(匯入器 + Else:/defer 映射)。
+//! 作為結構確認。比對執行結果留 M2(匯入器 + defer 映射)。
 //! 哨兵規則(I5):僅讀其資料格式,不引用實作。
 
 use std::path::Path;
@@ -35,8 +35,11 @@ fn classify(line: &str) -> &'static str {
     if l.starts_with("Syllables") || l.contains("::") {
         return "whitelist-syllables"; // 音節標注 → Span/Parse(M2;白名單)
     }
-    if l.starts_with("Else") || l.starts_with("Then") || l.contains("defer") {
-        return "whitelist-else-defer"; // docs/02 §13 開放項
+    if l.starts_with("Else") || l.starts_with("Then") {
+        return "block-boundary";
+    }
+    if l.contains("defer") {
+        return "whitelist-defer"; // docs/02 §13 開放項
     }
     if l.ends_with(':') {
         return "rule-header";
@@ -60,7 +63,12 @@ fn harness_skeleton_reads_community_corpus() {
 
     // 規則分類統計(muipidan + kharulian + nitherwe + syllabian)
     let mut stats: std::collections::BTreeMap<&str, usize> = Default::default();
-    for f in ["muipidan.lsc", "kharulian.lsc", "nitherwe.lsc", "syllabian.lsc"] {
+    for f in [
+        "muipidan.lsc",
+        "kharulian.lsc",
+        "nitherwe.lsc",
+        "syllabian.lsc",
+    ] {
         let src = std::fs::read_to_string(dir.join(f)).unwrap_or_default();
         for line in src.lines() {
             *stats.entry(classify(line)).or_default() += 1;

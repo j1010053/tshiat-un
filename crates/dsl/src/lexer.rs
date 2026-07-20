@@ -62,10 +62,14 @@ pub enum Tok {
     Plus,
     #[token("-")]
     Minus,
+    #[token("##")]
+    DoubleHash,
     #[token("#")]
     Hash,
     #[token("?")]
     Question,
+    #[token("||")]
+    DoublePipe,
     #[token("|")]
     Pipe,
     #[token("*")]
@@ -82,6 +86,7 @@ pub enum Tok {
 
     /// 識別字:字母開頭,可含字母/變音/數字/連字號(IPA 友善)。
     /// `Ø` 亦落入此類,由 parser 判為零特徵記號。
+    #[regex(r"\\[A-Za-z]\\[\p{L}][\p{L}\p{M}\p{N}\-]*", |lex| lex.slice().to_owned())]
     #[regex(r"[\p{L}][\p{L}\p{M}\p{N}\-]*", |lex| lex.slice().to_owned())]
     Ident(String),
 
@@ -129,6 +134,7 @@ pub fn lex_lines(src: &str) -> Result<Vec<Vec<Tok>>, LexError> {
                             | Tok::RBrack
                             | Tok::RBrace
                             | Tok::RParen
+                            | Tok::DoubleHash
                             | Tok::Hash
                             | Tok::Dot
                     )

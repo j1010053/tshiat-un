@@ -1,140 +1,313 @@
-//! 造詞器:表層字串 → `Word`(臨時韻律域,P1)。
-//!
-//! **暫定 CV 音節化**(M0 步驟 4 的 CLI 端到端所需):以宣告的 `Class vowel`
-//! 判別核心;每個元音起一音節、成一莫拉(onset 不入莫拉,I8);元音間的輔音串
-//! 全歸下一音節 onset(最大 onset);詞尾輔音併入末音節為 coda(不成莫拉)。
-//! 正式的 `Parse` 宣告(語法規格 §5,pattern language)於步驟 5+ 取代本函數。
-//!
-//! 符號化:貪婪最長匹配宣告過的 `Symbol`(NFC 已於 lexer 入口統一,此處再保險)。
+//! Input builders for single words and structured phrases.
 
-use tshiatun_core::repr::prosody::Span;
-use tshiatun_core::repr::word::{Seg, Word};
+use tshiatun_core::repr::prosody::{AnchorRef, Level, Span};
+use tshiatun_core::repr::word::{Bracket, MorphUnit, Seg, Word};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::lower::Program;
 use crate::DslError;
 
-/// 表層字串 → Word(含 Program 宣告的所有 melody tier,空 seq)。
+/// Build one legacy, unstructured prosodic word.
 pub fn build_word(p: &Program, text: &str) -> Result<Word, DslError> {
     let text: String = text.trim().nfc().collect();
-    // 貪婪最長符號匹配
-    let mut syms = Vec::new();
-    let mut rest = text.as_str();
-    'outer: while !rest.is_empty() {
-        // 由長到短嘗試已宣告符號(數量小,線性掃描即可)
+    let seg_ids = tokenize_symbols(p, &text)?;
+    build_word_from_ids(p, seg_ids, text)
+}
+
+/// Build one phonological phrase.
+///
+/// Whitespace separates prosodic words and `+` separates explicit stem-stage
+/// domains. These markers are structural and never enter the segment skeleton.
+pub fn build_phrase(p: &Program, text: &str) -> Result<Word, DslError> {
+    let text: String = text.trim().nfc().collect();
+    if text.is_empty() || text.contains('|') {
+        return Err(DslError::InvalidPhrase {
+            phrase: text,
+            reason: "expected one non-empty phrase without `||`".to_owned(),
+        });
+    }
+
+    let mut phrase = Word::new();
+    for pword in text.split_whitespace() {
+        let components: Vec<&str> = pword.split('+').collect();
+        if components.iter().any(|component| component.is_empty()) {
+            return Err(DslError::InvalidPhrase {
+                phrase: text.clone(),
+                reason: format!("empty stem domain in {pword:?}"),
+            });
+        }
+
+        // Tokenize each component independently so `t+s` cannot be swallowed
+        // by a declared multi-codepoint symbol `ts`. Syllabification still runs
+        // once over the complete pword, so `+` is not a syllable boundary.
+        let mut ids = Vec::new();
+        let mut component_lengths = Vec::with_capacity(components.len());
+        for component in components {
+            let component_ids = tokenize_symbols(p, component)?;
+            component_lengths.push(component_ids.len() as u32);
+            ids.extend(component_ids);
+        }
+
+        let word = build_word_from_ids(p, ids, pword.to_owned())?;
+        let word_lo = phrase.skeleton.len() as u32;
+        append_word(p, &mut phrase, word);
+        let word_hi = phrase.skeleton.len() as u32;
+        phrase.morph.push(Bracket {
+            unit: MorphUnit::Word,
+            lo: word_lo,
+            hi: word_hi,
+        });
+        let mut stem_lo = word_lo;
+        for length in component_lengths {
+            let stem_hi = stem_lo + length;
+            phrase.morph.push(Bracket {
+                unit: MorphUnit::Stem,
+                lo: stem_lo,
+                hi: stem_hi,
+            });
+            stem_lo = stem_hi;
+        }
+    }
+    Ok(phrase)
+}
+
+/// Build all `||`-delimited phrases on one input line.
+///
+/// Phrase-stage rules run independently on each returned representation, so
+/// they cannot cross the phrase boundary.
+pub fn build_phrases(p: &Program, text: &str) -> Result<Vec<Word>, DslError> {
+    let text: String = text.trim().nfc().collect();
+    if text.is_empty() {
+        return Err(DslError::InvalidPhrase {
+            phrase: text,
+            reason: "empty phrase input".to_owned(),
+        });
+    }
+    let parts: Vec<&str> = text.split("||").collect();
+    if parts.iter().any(|part| part.trim().is_empty()) {
+        return Err(DslError::InvalidPhrase {
+            phrase: text,
+            reason: "empty phrase next to `||`".to_owned(),
+        });
+    }
+    parts
+        .into_iter()
+        .map(|part| build_phrase(p, part.trim()))
+        .collect()
+}
+
+fn tokenize_symbols(
+    p: &Program,
+    text: &str,
+) -> Result<Vec<tshiatun_core::repr::intern::SymId>, DslError> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
         let mut best: Option<(&str, usize)> = None;
-        for cand in all_symbol_names(p) {
-            if rest.starts_with(cand) && best.map_or(true, |(_, l)| cand.len() > l) {
-                best = Some((cand, cand.len()));
+        for candidate in all_symbol_names(p) {
+            if rest.starts_with(candidate)
+                && best.map_or(true, |(_, length)| candidate.len() > length)
+            {
+                best = Some((candidate, candidate.len()));
             }
         }
         match best {
-            Some((name, len)) => {
-                syms.push(name.to_owned());
-                rest = &rest[len..];
-                continue 'outer;
+            Some((name, length)) => {
+                ids.push(resolve_symbol(p, name)?);
+                rest = &rest[length..];
             }
             None => {
                 return Err(DslError::UnknownSegment {
-                    word: text.clone(),
+                    word: text.to_owned(),
                     at: text.len() - rest.len(),
-                })
+                });
             }
         }
     }
+    Ok(ids)
+}
 
-    // 核心類:Parse 宣告優先(D24 子集),否則退回 `Class vowel` 暫定行為
+fn build_word_from_ids(
+    p: &Program,
+    seg_ids: Vec<tshiatun_core::repr::intern::SymId>,
+    source: String,
+) -> Result<Word, DslError> {
     let nucleus_ids: Vec<tshiatun_core::repr::intern::SymId> = p
         .parse_cfg
         .as_ref()
-        .filter(|c| !c.nucleus.is_empty())
-        .map(|c| c.nucleus.clone())
+        .filter(|config| !config.nucleus.is_empty())
+        .map(|config| config.nucleus.clone())
         .or_else(|| p.classes.get("vowel").cloned())
         .unwrap_or_default();
 
-    let mut w = Word::new();
-    let mut seg_ids = Vec::new();
-    for name in &syms {
-        let sym = resolve_symbol(p, name)?;
+    let mut word = Word::new();
+    for &sym in &seg_ids {
         let feats = p.env.inv.feats_of(sym).unwrap_or_default();
-        seg_ids.push(sym);
-        w.skeleton.push(Seg::new(sym, feats));
+        word.skeleton.push(Seg::new(sym, feats));
     }
-    let n = w.skeleton.len() as u32;
-    let nuclei: Vec<u32> = (0..n)
-        .filter(|&i| nucleus_ids.contains(&seg_ids[i as usize]))
+    let length = word.skeleton.len() as u32;
+    let nuclei: Vec<u32> = (0..length)
+        .filter(|&index| nucleus_ids.contains(&seg_ids[index as usize]))
         .collect();
-    if nuclei.is_empty() && n > 0 {
-        return Err(DslError::NoNucleus { word: text });
+    if nuclei.is_empty() && length > 0 {
+        return Err(DslError::NoNucleus { word: source });
     }
 
-    // 音節界:核心間輔音串——有 Parse onset 類(`@X?` = 至多一)時僅末一個
-    // (且屬該類)歸下一音節 onset,其餘為前音節 coda;無宣告 = 全歸下一音節(舊行為)。
-    let onset_take = |gap_last: u32| -> u32 {
-        match p.parse_cfg.as_ref().and_then(|c| c.onset.as_ref()) {
-            None => u32::MAX, // 全部
-            Some(cls) => {
-                if cls.contains(&seg_ids[gap_last as usize]) {
-                    1
-                } else {
-                    0
-                }
-            }
+    let onset_take = |last_in_gap: u32| -> u32 {
+        match p
+            .parse_cfg
+            .as_ref()
+            .and_then(|config| config.onset.as_ref())
+        {
+            None => u32::MAX,
+            Some(class) => u32::from(class.contains(&seg_ids[last_in_gap as usize])),
         }
     };
-    let mut syl_start: u32 = 0;
+    let mut syllable_start = 0;
     for pair in nuclei.windows(2) {
-        let (prev, next) = (pair[0], pair[1]);
-        let gap_len = next - prev - 1;
-        let take = if gap_len == 0 { 0 } else { onset_take(next - 1).min(gap_len) };
+        let (previous, next) = (pair[0], pair[1]);
+        let gap_length = next - previous - 1;
+        let take = if gap_length == 0 {
+            0
+        } else {
+            onset_take(next - 1).min(gap_length)
+        };
         let boundary = next - take;
-        w.prosody.syllables.push(Span::new(syl_start, boundary));
-        syl_start = boundary;
+        word.prosody
+            .syllables
+            .push(Span::new(syllable_start, boundary));
+        syllable_start = boundary;
     }
-    if n > 0 {
-        w.prosody.syllables.push(Span::new(syl_start, n));
+    if length > 0 {
+        word.prosody
+            .syllables
+            .push(Span::new(syllable_start, length));
     }
 
-    // 莫拉:核心各一;WBP(Parse mora 第二擇一)時,coda 類音段各自帶莫拉
-    let wbp = p.parse_cfg.as_ref().and_then(|c| c.wbp_coda.as_ref());
-    for i in 0..n {
-        if nuclei.contains(&i) {
-            w.prosody.moras.push(Span::new(i, i + 1));
-        } else if let Some(cls) = wbp {
-            // coda 判定:屬 WBP 類、且在其音節內位於某核心之後
-            let in_syl_after_nucleus = w
-                .prosody
-                .syllables
-                .iter()
-                .any(|s| s.contains_idx(i) && nuclei.iter().any(|&nu| s.contains_idx(nu) && nu < i));
-            if cls.contains(&seg_ids[i as usize]) && in_syl_after_nucleus {
-                w.prosody.moras.push(Span::new(i, i + 1));
+    let weight_by_position = p
+        .parse_cfg
+        .as_ref()
+        .and_then(|config| config.wbp_coda.as_ref());
+    for index in 0..length {
+        if nuclei.contains(&index) {
+            word.prosody.moras.push(Span::new(index, index + 1));
+        } else if let Some(class) = weight_by_position {
+            let coda_after_nucleus = word.prosody.syllables.iter().any(|syllable| {
+                syllable.contains_idx(index)
+                    && nuclei
+                        .iter()
+                        .any(|&nucleus| syllable.contains_idx(nucleus) && nucleus < index)
+            });
+            if class.contains(&seg_ids[index as usize]) && coda_after_nucleus {
+                word.prosody.moras.push(Span::new(index, index + 1));
             }
         }
     }
 
-    for t in &p.tiers {
-        w.melodies.push(t.clone());
+    for tier in &p.tiers {
+        word.melodies.push(tier.clone());
     }
-    Ok(w)
+    Ok(word)
+}
+
+fn append_word(p: &Program, phrase: &mut Word, mut word: Word) {
+    let segment_offset = phrase.skeleton.len() as u32;
+    let syllable_offset = phrase.prosody.syllables.len() as u32;
+    let foot_offset = phrase.prosody.feet.len() as u32;
+    let anchor_offset =
+        |level: Level, representation: &Word| -> u32 { representation.anchor_count(level) as u32 };
+
+    for span in &mut word.prosody.moras {
+        span.lo += segment_offset;
+        span.hi += segment_offset;
+    }
+    for span in &mut word.prosody.syllables {
+        span.lo += segment_offset;
+        span.hi += segment_offset;
+    }
+    for span in &mut word.prosody.feet {
+        span.lo += syllable_offset;
+        span.hi += syllable_offset;
+    }
+    for span in &mut word.prosody.pwords {
+        span.lo += foot_offset;
+        span.hi += foot_offset;
+    }
+    for (id, spans) in &mut word.prosody.extra {
+        let lower = p
+            .env
+            .domains
+            .get(*id)
+            .map(|definition| definition.lower)
+            .unwrap_or(Level::Segment);
+        let offset = anchor_offset(lower, phrase);
+        for span in spans {
+            span.lo += offset;
+            span.hi += offset;
+        }
+    }
+
+    for tier in &mut word.melodies {
+        let offset = anchor_offset(tier.anchor, phrase);
+        for autoseg in &mut tier.seq {
+            for link in autoseg.links.iter_mut() {
+                let link_offset = anchor_offset(link.level, phrase);
+                *link = AnchorRef::new(link.level, link.index + link_offset);
+            }
+            if let Some(origin) = autoseg.origin.as_mut() {
+                *origin += offset;
+            }
+        }
+    }
+    for bracket in &mut word.morph {
+        bracket.lo += segment_offset;
+        bracket.hi += segment_offset;
+    }
+
+    phrase.skeleton.append(&mut word.skeleton);
+    phrase.prosody.moras.append(&mut word.prosody.moras);
+    phrase.prosody.syllables.append(&mut word.prosody.syllables);
+    phrase.prosody.feet.append(&mut word.prosody.feet);
+    phrase.prosody.pwords.append(&mut word.prosody.pwords);
+    for (id, mut spans) in word.prosody.extra {
+        match phrase
+            .prosody
+            .extra
+            .iter_mut()
+            .find(|(other, _)| *other == id)
+        {
+            Some((_, existing)) => existing.append(&mut spans),
+            None => phrase.prosody.extra.push((id, spans)),
+        }
+    }
+    for mut tier in word.melodies {
+        match phrase
+            .melodies
+            .iter_mut()
+            .find(|existing| existing.name == tier.name)
+        {
+            Some(existing) => existing.seq.append(&mut tier.seq),
+            None => phrase.melodies.push(tier),
+        }
+    }
+    phrase.morph.append(&mut word.morph);
+    if word.stale.any() {
+        phrase.stale.mark_all();
+    }
 }
 
 fn all_symbol_names<'a>(p: &'a Program) -> impl Iterator<Item = &'a str> {
-    // Inventory 未存名稱;由 interner 反查(宣告過的 Symbol 必已 intern)
-    (0..p.env.syms.len() as u32).filter_map(|i| {
-        let sym = tshiatun_core::repr::intern::SymId(i);
-        p.env.inv.feats_of(sym)?; // 只取音素庫內的符號
-        p.env.syms.resolve(sym)
+    (0..p.env.syms.len() as u32).filter_map(|index| {
+        let symbol = tshiatun_core::repr::intern::SymId(index);
+        p.env.inv.feats_of(symbol)?;
+        p.env.syms.resolve(symbol)
     })
 }
 
-fn resolve_symbol(
-    p: &Program,
-    name: &str,
-) -> Result<tshiatun_core::repr::intern::SymId, DslError> {
+fn resolve_symbol(p: &Program, name: &str) -> Result<tshiatun_core::repr::intern::SymId, DslError> {
     (0..p.env.syms.len() as u32)
         .map(tshiatun_core::repr::intern::SymId)
-        .find(|&s| p.env.syms.resolve(s) == Some(name))
+        .find(|&symbol| p.env.syms.resolve(symbol) == Some(name))
         .ok_or_else(|| DslError::UnknownSegment {
             word: name.to_owned(),
             at: 0,

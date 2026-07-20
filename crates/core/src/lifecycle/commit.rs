@@ -10,7 +10,7 @@
 //! 跨層連鎖重編(音段增刪 → 上層 Span / 旋律 link 位移)不在此步,留步驟 5(I10)。
 
 use crate::repr::melody::{Autoseg, Links};
-use crate::repr::prosody::AnchorRef;
+use crate::repr::prosody::{AnchorRef, Level, Span};
 use crate::repr::word::{Seg, Word};
 
 use super::action::Action;
@@ -18,9 +18,9 @@ use super::error::EngineError;
 
 /// 在凍結快照 `before` 上套用 `actions`,回傳新 `Word`。任一 Action 索引越界 → `EngineError`。
 pub fn commit(before: &Word, actions: &[Action]) -> Result<Word, EngineError> {
-    let mut after = before.clone(); // I1:快照 = clone
-    // 全部 Action 以前狀態索引;SegRewrite(長度不變,I12)/韻律/旋律先套用,
-    // SegDelete 的跨層連鎖(I13)最後跑並重映射一切。
+    // I1:快照 = clone。全部 Action 以前狀態索引；SegRewrite(長度不變,I12)、
+    // 韻律與旋律先套用，SegDelete 的跨層連鎖(I13)最後跑並重映射一切。
+    let mut after = before.clone();
     apply_segmental(&mut after, actions)?;
     apply_prosodic(&mut after, actions)?;
     apply_melodic(&mut after, actions)?;
@@ -31,9 +31,74 @@ pub fn commit(before: &Word, actions: &[Action]) -> Result<Word, EngineError> {
 /// SegDelete 連鎖(I13):骨架移除 → Span 平移 → 空節點政策(mora keep-empty、
 /// 其餘 delete)→ 無核心音節清理 → 孤兒空莫拉清理 → 旋律 links 重映射
 /// (錨點消失 = on-anchor-loss float,D14;序列原位不動,D6)→ stale 標記。
-fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineError> {
-    use crate::repr::prosody::Level;
+fn lower_span_to_segments(word: &Word, lower: Level, span: Span) -> Option<(u32, u32)> {
+    if span.lo == span.hi {
+        let boundary = if span.lo < word.anchor_count(lower) as u32 {
+            anchor_segment_span(word, AnchorRef::new(lower, span.lo))?.0
+        } else if span.lo > 0 {
+            anchor_segment_span(word, AnchorRef::new(lower, span.lo - 1))?.1
+        } else {
+            0
+        };
+        return Some((boundary, boundary));
+    }
 
+    let mut result: Option<(u32, u32)> = None;
+    for index in span.lo..span.hi {
+        let (lo, hi) = anchor_segment_span(word, AnchorRef::new(lower, index))?;
+        result = Some(match result {
+            Some((old_lo, old_hi)) => (old_lo.min(lo), old_hi.max(hi)),
+            None => (lo, hi),
+        });
+    }
+    result
+}
+
+fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
+    match anchor.level {
+        Level::Segment => ((anchor.index as usize) < word.skeleton.len())
+            .then_some((anchor.index, anchor.index + 1)),
+        Level::Mora => word
+            .prosody
+            .moras
+            .get(anchor.index as usize)
+            .map(|span| (span.lo, span.hi)),
+        Level::Syllable => word
+            .prosody
+            .syllables
+            .get(anchor.index as usize)
+            .map(|span| (span.lo, span.hi)),
+        Level::Foot => word
+            .prosody
+            .feet
+            .get(anchor.index as usize)
+            .copied()
+            .and_then(|span| lower_span_to_segments(word, Level::Syllable, span)),
+        Level::Pword => word
+            .prosody
+            .pwords
+            .get(anchor.index as usize)
+            .copied()
+            .and_then(|span| lower_span_to_segments(word, Level::Foot, span)),
+        // Core does not own the custom-domain registry needed to follow an
+        // arbitrary lower chain. Custom anchors are not rebased in M0 either.
+        Level::Custom(_) => None,
+    }
+}
+
+fn origin_morphs_for_anchor(word: &Word, anchor: AnchorRef) -> smallvec::SmallVec<[usize; 2]> {
+    let Some((lo, hi)) = anchor_segment_span(word, anchor) else {
+        return smallvec::SmallVec::new();
+    };
+    word.morph
+        .iter()
+        .enumerate()
+        .filter(|(_, bracket)| bracket.lo <= lo && hi <= bracket.hi)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineError> {
     let mut deleted: Vec<usize> = actions
         .iter()
         .filter_map(|a| match *a {
@@ -50,6 +115,9 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
     if let Some(&bad) = deleted.iter().find(|&&i| i >= len) {
         return Err(EngineError::SegIndexOutOfRange { idx: bad, len });
     }
+    // Preserve the frozen, pre-deletion anchor geometry.  It is needed below
+    // to remember which stable word/stem bracket owned a lost melody anchor.
+    let before_delete = after.clone();
 
     // (a) 骨架移除 + 音段新舊索引映射(None = 已刪)
     let seg_map: Vec<Option<u32>> = {
@@ -77,6 +145,16 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
         let cut = deleted.iter().take_while(|&&d| (d as u32) < x).count() as u32;
         x - cut
     };
+    // Morphological/prosodic-word brackets live on the segment axis too.  They
+    // are structural boundaries (not fake segments), so every segmental
+    // deletion must rebase them with the same map as mora/syllable spans.
+    // Keep empty brackets: their stable slot preserves domain identity when a
+    // complete stem or word is deleted. The executor can therefore keep a
+    // Then:/propagate chain on that same (now empty) domain.
+    for bracket in after.morph.iter_mut() {
+        bracket.lo = shift(bracket.lo);
+        bracket.hi = shift(bracket.hi);
+    }
     for m in after.prosody.moras.iter_mut() {
         let (lo, hi) = (shift(m.lo), shift(m.hi));
         m.lo = lo;
@@ -117,16 +195,20 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
         .prosody
         .moras
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(mora_index, m)| {
             if !m.is_empty_node() {
                 return true;
             }
-            after
+            let Some(original_mora) = before_delete.prosody.moras.get(mora_index) else {
+                return false;
+            };
+            before_delete
                 .prosody
                 .syllables
                 .iter()
                 .zip(&syl_alive)
-                .any(|(s, &alive)| alive && m.within(s))
+                .any(|(s, &alive)| alive && original_mora.within(s))
         })
         .collect();
 
@@ -163,7 +245,12 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
 
     // 音步(over 音節)/韻詞(over 音步):依音節映射平移;變空即刪(on-daughter-loss delete)。
     remap_upper_layer(&mut after.prosody.feet, &syl_map);
-    let feet_alive: Vec<bool> = after.prosody.feet.iter().map(|f| !f.is_empty_node()).collect();
+    let feet_alive: Vec<bool> = after
+        .prosody
+        .feet
+        .iter()
+        .map(|f| !f.is_empty_node())
+        .collect();
     let feet_map = make_map(&feet_alive);
     after.prosody.feet.retain(|f| !f.is_empty_node());
     remap_upper_layer(&mut after.prosody.pwords, &feet_map);
@@ -184,16 +271,21 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
         for a in tier.seq.iter_mut() {
             let mut new_links = crate::repr::melody::Links::new();
             let mut dropped_at: Option<u32> = None;
+            let mut dropped_morphs = None;
             for l in a.links.iter() {
                 if let Some(ni) = map(l.index) {
                     new_links.push(AnchorRef::new(l.level, ni));
                 } else {
-                    dropped_at.get_or_insert(coord(l.index));
+                    if dropped_at.is_none() {
+                        dropped_at = Some(coord(l.index));
+                        dropped_morphs = Some(origin_morphs_for_anchor(&before_delete, *l));
+                    }
                 }
             }
             if new_links.is_empty() && !a.links.is_empty() {
                 // 浮游化(D14):寫入原位記憶(I11 v2,重編後座標)
                 a.origin = dropped_at;
+                a.origin_morphs = dropped_morphs.unwrap_or_default();
             } else if let Some(o) = a.origin {
                 a.origin = Some(coord(o)); // 既有原位同步重映射
             }
@@ -229,10 +321,7 @@ fn remap_upper_layer(spans: &mut [crate::repr::prosody::Span], lower_map: &[Opti
             }
             _ => {
                 // 全滅:壓成空節點,呼叫端隨後過濾
-                let base = lower_map
-                    .get(s.lo as usize)
-                    .and_then(|&m| m)
-                    .unwrap_or(0);
+                let base = lower_map.get(s.lo as usize).and_then(|&m| m).unwrap_or(0);
                 s.lo = base;
                 s.hi = base;
             }
@@ -270,9 +359,10 @@ fn apply_prosodic(after: &mut Word, actions: &[Action]) -> Result<(), EngineErro
                     .level_mut(level)
                     .ok_or(EngineError::NotAProsodyLevel(level))?;
                 let len = spans.len();
-                let s = spans
-                    .get_mut(node)
-                    .ok_or(EngineError::NodeOutOfRange { level, node, len })?;
+                let s =
+                    spans
+                        .get_mut(node)
+                        .ok_or(EngineError::NodeOutOfRange { level, node, len })?;
                 // 最小連續擴展以涵蓋 target(補償性延長:空莫拉向元音重掛)。
                 s.lo = s.lo.min(target);
                 s.hi = s.hi.max(target + 1);
@@ -287,9 +377,10 @@ fn apply_prosodic(after: &mut Word, actions: &[Action]) -> Result<(), EngineErro
                     .level_mut(level)
                     .ok_or(EngineError::NotAProsodyLevel(level))?;
                 let len = spans.len();
-                let s = spans
-                    .get_mut(node)
-                    .ok_or(EngineError::NodeOutOfRange { level, node, len })?;
+                let s =
+                    spans
+                        .get_mut(node)
+                        .ok_or(EngineError::NodeOutOfRange { level, node, len })?;
                 if !s.contains_idx(target) {
                     // 已不支配 target:冪等 noop。
                 } else if target == s.lo {
@@ -409,10 +500,19 @@ fn apply_tier(
                 }
                 let mut links: Links = links.clone();
                 normalize_links(&mut links);
+                let origin_morphs = origin
+                    .map(|index| {
+                        origin_morphs_for_anchor(
+                            after,
+                            AnchorRef::new(after.melodies[ti].anchor, index),
+                        )
+                    })
+                    .unwrap_or_default();
                 ins_before[pos].push(Autoseg {
                     val: *val,
                     links,
                     origin: *origin,
+                    origin_morphs,
                 });
             }
             _ => {}

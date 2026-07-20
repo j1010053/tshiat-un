@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use tshiatun_core::repr::notation;
 use tshiatun_dsl::lexurgy::{convert_lsc, ConversionOptions, DiagnosticSeverity};
-use tshiatun_dsl::{build_word, compile, run_program, surface, Program};
+use tshiatun_dsl::{build_phrases, compile, run_program, surface_phrase, Program};
 
 const USAGE: &str = "usage:
   tshiatun [--trace] <rules.qy> <words.txt>
@@ -77,8 +77,8 @@ fn run_command(args: &[String]) -> ExitCode {
         if word_text.is_empty() || word_text.starts_with("/*") {
             continue;
         }
-        let word = match build_word(&program, word_text) {
-            Ok(word) => word,
+        let phrases = match build_phrases(&program, word_text) {
+            Ok(phrases) => phrases,
             Err(error) => {
                 eprintln!("error: {error}");
                 return ExitCode::FAILURE;
@@ -86,46 +86,53 @@ fn run_command(args: &[String]) -> ExitCode {
         };
         if trace {
             println!("*{word_text}");
-            println!("  {:<14} {}", "input", render_trace(&program, &word));
         }
-        let steps = match run_program(&program, word) {
-            Ok(steps) => steps,
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let last = steps
-            .last()
-            .map(|step| step.word.clone())
-            .unwrap_or_default();
-        if trace {
-            for step in &steps {
-                let issues = if step.issues.is_empty() {
-                    String::new()
+        let mut outputs = Vec::with_capacity(phrases.len());
+        for (phrase_index, phrase) in phrases.into_iter().enumerate() {
+            if trace {
+                let label = if phrase_index == 0 {
+                    "input"
                 } else {
-                    format!("   [{} issue(s)]", step.issues.len())
+                    "input ||"
                 };
-                println!(
-                    "  {:<14} {}{}",
-                    step.rule,
-                    render_trace(&program, &step.word),
-                    issues
-                );
+                println!("  {:<14} {}", label, render_trace(&program, &phrase));
+            }
+            let fallback = phrase.clone();
+            let steps = match run_program(&program, phrase) {
+                Ok(steps) => steps,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let last = steps
+                .last()
+                .map(|step| step.word.clone())
+                .unwrap_or(fallback);
+            if trace {
+                for step in &steps {
+                    let issues = if step.issues.is_empty() {
+                        String::new()
+                    } else {
+                        format!("   [{} issue(s)]", step.issues.len())
+                    };
+                    println!(
+                        "  {:<14} {}{}",
+                        step.rule,
+                        render_trace(&program, &step.word),
+                        issues
+                    );
+                }
+            }
+            match surface_phrase(&program, &last) {
+                Ok(output) => outputs.push(output),
+                Err(error) => {
+                    eprintln!("error: spell-out: {error}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
-        let output = match surface(&program, &last) {
-            Some(Ok(surface)) => surface.replace(' ', ""),
-            Some(Err(error)) => {
-                eprintln!("error: spell-out: {error}");
-                return ExitCode::FAILURE;
-            }
-            None => last
-                .skeleton
-                .iter()
-                .filter_map(|segment| program.env.syms.resolve(segment.sym))
-                .collect(),
-        };
+        let output = outputs.join(" || ");
         if trace {
             println!("  {:<14} {output}\n", "output");
         } else {

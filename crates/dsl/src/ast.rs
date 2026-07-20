@@ -52,6 +52,12 @@ pub enum Element {
     Empty,
     /// `#`(詞界)
     Boundary,
+    /// `##`: an actual seam between two prosodic words.
+    InterWordBoundary,
+    /// `+`: an explicit stem-domain seam.
+    StemBoundary,
+    /// `||`: the outer edge of the current phonological phrase.
+    PhraseBoundary,
     /// `.`(音節界;僅環境內)
     SylBoundary,
     /// `*`(刪除;僅改寫輸出側)
@@ -70,8 +76,14 @@ pub struct Repeat {
 }
 
 impl Repeat {
-    pub const ONE: Self = Self { min: 1, max: Some(1) };
-    pub const OPTIONAL: Self = Self { min: 0, max: Some(1) };
+    pub const ONE: Self = Self {
+        min: 1,
+        max: Some(1),
+    };
+    pub const OPTIONAL: Self = Self {
+        min: 0,
+        max: Some(1),
+    };
     pub const ZERO_OR_MORE: Self = Self { min: 0, max: None };
     pub const ONE_OR_MORE: Self = Self { min: 1, max: None };
 }
@@ -140,11 +152,7 @@ pub enum Stmt {
         on_conflict: Option<String>,
     },
     /// `shift <n> <軌道單位> <方向>`
-    Shift {
-        n: u32,
-        unit: String,
-        ward: String,
-    },
+    Shift { n: u32, unit: String, ward: String },
     /// `dominate <sel> -> <sel> <方向>`(結構修復)
     Dominate {
         sel: Selector,
@@ -182,6 +190,132 @@ pub enum OrdinalAst {
     First,
 }
 
+/// Lexurgy-compatible rule-block IR.
+///
+/// Ordinary expressions form a `Simultaneous` leaf. `Then:` and `Else:` build
+/// `Sequential` and `FirstMatching` nodes respectively; unparenthesized source
+/// may not mix those two node kinds. `Propagate` modifies the block immediately
+/// following a boundary. The recursive shape is ready for the later grouped
+/// block parser without another execution-model change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleBlock<T> {
+    Simultaneous(Vec<T>),
+    Sequential(Vec<RuleBlock<T>>),
+    FirstMatching(Vec<RuleBlock<T>>),
+    Propagate(Box<RuleBlock<T>>),
+}
+
+impl<T> Default for RuleBlock<T> {
+    fn default() -> Self {
+        Self::Simultaneous(Vec::new())
+    }
+}
+
+impl<T> RuleBlock<T> {
+    pub fn first(statements: Vec<T>) -> Self {
+        Self::Simultaneous(statements)
+    }
+
+    pub fn statements(&self) -> Box<dyn Iterator<Item = &T> + '_> {
+        match self {
+            Self::Simultaneous(statements) => Box::new(statements.iter()),
+            Self::Sequential(blocks) | Self::FirstMatching(blocks) => {
+                Box::new(blocks.iter().flat_map(Self::statements))
+            }
+            Self::Propagate(block) => block.statements(),
+        }
+    }
+
+    pub fn push_statement(&mut self, statement: T) {
+        match self {
+            Self::Simultaneous(statements) => statements.push(statement),
+            Self::Sequential(blocks) | Self::FirstMatching(blocks) => {
+                if let Some(block) = blocks.last_mut() {
+                    block.push_statement(statement);
+                } else {
+                    blocks.push(Self::first(vec![statement]));
+                }
+            }
+            Self::Propagate(block) => block.push_statement(statement),
+        }
+    }
+
+    fn following(statement: Option<T>, propagate: bool) -> Self {
+        let block = Self::first(statement.into_iter().collect());
+        if propagate {
+            Self::Propagate(Box::new(block))
+        } else {
+            block
+        }
+    }
+
+    /// Start a `Then:` step. Returns false for an empty predecessor or a flat
+    /// `Then:`/`Else:` mixture.
+    pub fn start_then(&mut self, inline: Option<T>, propagate: bool) -> bool {
+        match self {
+            Self::Simultaneous(statements) if !statements.is_empty() => {
+                let first = Self::Simultaneous(std::mem::take(statements));
+                *self = Self::Sequential(vec![first, Self::following(inline, propagate)]);
+                true
+            }
+            Self::Sequential(blocks) if blocks.last().is_some_and(RuleBlock::is_well_formed) => {
+                blocks.push(Self::following(inline, propagate));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Start an `Else:` alternative. Returns false for an empty predecessor or
+    /// a flat `Then:`/`Else:` mixture.
+    pub fn start_else(&mut self, inline: Option<T>, propagate: bool) -> bool {
+        match self {
+            Self::Simultaneous(statements) if !statements.is_empty() => {
+                let first = Self::Simultaneous(std::mem::take(statements));
+                *self = Self::FirstMatching(vec![first, Self::following(inline, propagate)]);
+                true
+            }
+            Self::FirstMatching(blocks) if blocks.last().is_some_and(RuleBlock::is_well_formed) => {
+                blocks.push(Self::following(inline, propagate));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_well_formed(&self) -> bool {
+        match self {
+            Self::Simultaneous(statements) => !statements.is_empty(),
+            Self::Sequential(blocks) | Self::FirstMatching(blocks) => {
+                blocks.len() >= 2 && blocks.iter().all(Self::is_well_formed)
+            }
+            Self::Propagate(block) => block.is_well_formed(),
+        }
+    }
+
+    pub fn try_map<U, E>(
+        &self,
+        map_leaf: &mut impl FnMut(&[T]) -> Result<Vec<U>, E>,
+    ) -> Result<RuleBlock<U>, E> {
+        match self {
+            Self::Simultaneous(statements) => map_leaf(statements).map(RuleBlock::Simultaneous),
+            Self::Sequential(blocks) => blocks
+                .iter()
+                .map(|block| block.try_map(map_leaf))
+                .collect::<Result<Vec<_>, _>>()
+                .map(RuleBlock::Sequential),
+            Self::FirstMatching(blocks) => blocks
+                .iter()
+                .map(|block| block.try_map(map_leaf))
+                .collect::<Result<Vec<_>, _>>()
+                .map(RuleBlock::FirstMatching),
+            Self::Propagate(block) => block
+                .try_map(map_leaf)
+                .map(|block| RuleBlock::Propagate(Box::new(block))),
+        }
+    }
+}
+
 /// 具名規則(`scan` 有值 = Scan 塊;塊內每條語句各為一條規則)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleAst {
@@ -191,7 +325,7 @@ pub struct RuleAst {
     pub filter: Option<Selector>,
     /// 反覆套用到固定點；循環會是 error。
     pub propagate: bool,
-    pub stmts: Vec<Stmt>,
+    pub body: RuleBlock<Stmt>,
 }
 
 /// Spell-out 宣告區塊(C10;語意權威=執行語意 §6)。

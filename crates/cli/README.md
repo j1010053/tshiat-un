@@ -6,11 +6,16 @@ Autosegmental(自體段)音變 DSL:多層音韻表徵(聲調/鼻化/和諧為一
 ## 用法
 
 ```
-tshiatun <rules.qy> <words.txt>            # 詞表 → 詞表′(一行一詞)
-tshiatun --trace <rules.qy> <words.txt>    # 逐規則推導表(每 commit 一行)+ spell-out
+tshiatun <rules.qy> <words.txt>            # 深層形式 → 表層形式（一行可含多詞 phrase）
+tshiatun --trace <rules.qy> <words.txt>    # 逐 named rule 推導表 + spell-out
 tshiatun convert lexurgy input.lsc -o output.qy
 tshiatun convert lexurgy --strict input.lsc > output.qy
 ```
+
+詞表輸入以 `+` 分 stem-stage domain、一般空白分 prosodic word、`||` 分
+phonological phrase。規則端的 `#` 是每個詞的邊緣，`##` 是兩詞之間的接縫，
+`.` 是實際音節界，`||` 是片語外緣。`stage: stem|word|phrase` 只限制規則的
+可見域，不會把 stage scope 的頭尾偽裝成這些語言學邊界。
 
 ## Lexurgy `.lsc` 相容層
 
@@ -25,16 +30,22 @@ tshiatun convert lexurgy --strict input.lsc > output.qy
 - 多音段 input/output literal（依宣告 symbol 貪婪切分，支援合併）、`*` 刪除、
   `?`／`*`／`+` 量詞與有序回溯。
 - `{A, B} => {C, D}` 位置配對、同 expression 重疊優先序。
-- 矩陣否定 `!value`、特徵變數 `αFeature`、`/` 正環境與 `//` 排除環境。
+- 矩陣否定 `!value`、獨立特徵變數 `α/β/γFeature`（ASCII 可寫
+  `\a\Feature`／`\b\Feature`／`\g\Feature`）、`/` 正環境與 `//` 排除環境。
 - 規則 filter 的 filtered projection、`propagate` 固定點與循環／上限偵測。
+- Lexurgy block：同 leaf simultaneous、`Then:` 依序 commit、`Else:` 第一命中；
+  `word` stage 會讓每個 prosodic word 各自選擇 `Else:` 分支。
 - 簡單非 floating、非重音的附加符號；轉換器會產生對應 Symbol variants。
 
 目前明確暫緩：
 
 - Deromanizer／Romanizer。
 - Syllables、syllable feature、stress 與 autosegment `Element`。
-- capture（`$1`、`$.1`）、跨詞規則 `$$`、Then／Else。
-- group、數值量詞範圍、`ltr`／`rtl` 與 floating／`first` 等進階附加符號。
+- capture（`$1`、`$.1`）、以 `$$` 作結構替換／接詞；環境中的
+  同一實體行、沒有 repeater 的裸 `$$` 已可轉為 qy `##`，轉換器並會為該
+  rule block 加上 `stage: phrase`。
+- 括號 group（因此平坦同層不得混寫 `Then:`／`Else:`）、數值量詞範圍、
+  `ltr`／`rtl` 與 floating／`first` 等進階附加符號。
 - 會增加音段數的 literal replacement（例如 `a => bc`）；CLI 目前會拒絕，
   不會以單一 opaque symbol 近似。
 
@@ -55,6 +66,9 @@ Melody tone {H, M, L} anchor mora      /* 旋律層(自體段) */
 rule-name:                             /* 具名規則;stage: stem|word|phrase 可標 */
     [+voice]&onset => [-voice]         /* 音段規則:A => B / C _ D;* = 刪除 */
     insert H floating near mora / onset&[-voice] _
+    Then: [-voice] => [+voice]         /* 讀取前一 leaf commit 後的 Word */
+choice: a => i / b _ d
+    Else: u => o / b _ g               /* 前支有 match（即使同值）就短路 */
 dock-t: dock tone&floating strategy nearest
 spr:    spread +nasal rightward blocked-by [-sonorant] within pword
 fill-t: fill tone Ø => M within pword
@@ -73,7 +87,8 @@ Spell-out:
 
 ## 語意要點
 
-- 每條規則一次 commit:凍結快照上匹配 → 一次寫入(parallel 不自我餵食)。
+- 每個 simultaneous leaf 一次 commit；`Then:` 才開下一 leaf，`Else:` 依 match
+  選第一支。trace 仍維持每條 named rule 一筆。
 - 浮游自體段合法且有原位記憶;錨點被刪 → 調浮游(stability)。
 - 空莫拉是可修復的暫態(補償性延長);spell-out 是純函數,雙莫拉 → `ː`。
 

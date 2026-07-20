@@ -24,7 +24,7 @@ fn dsl_8_1_end_to_end() {
     let p = compile(RULES).expect("8.1 rule file must compile");
     assert_eq!(p.rules.len(), 5);
     assert_eq!(p.rules[0].name, "tonogenesis");
-    assert_eq!(p.rules[0].stmts.len(), 2); // 平行子項(B5 共享一次 match)
+    assert_eq!(p.rules[0].body.statements().count(), 2); // 平行子項(B5 共享一次 match)
 
     let mut transcript = String::new();
     let mut finals = Vec::new();
@@ -60,7 +60,10 @@ fn dsl_8_1_end_to_end() {
     assert_eq!(tone(&finals[0]), "H~μ0");
     assert_eq!(tone(&finals[1]), "L~μ0");
     // baba:devoicing 出於 DSL;OCP 合併為延展
-    assert_eq!(notation::render_skeleton(&finals[2], &p.env.syms), "p a p a");
+    assert_eq!(
+        notation::render_skeleton(&finals[2], &p.env.syms),
+        "p a p a"
+    );
     assert_eq!(tone(&finals[2]), "L~μ0~μ1");
     // a:fill 補 M
     assert_eq!(tone(&finals[3]), "M~μ0");

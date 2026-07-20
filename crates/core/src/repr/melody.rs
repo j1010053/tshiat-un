@@ -66,6 +66,12 @@ pub struct Autoseg {
     /// 錨點刪除浮游化(D14)時由 commit 寫入舊位;是 D6「不漂移」的位置記憶,
     /// 非聯結資訊複本。dock 投影優先取此值。
     pub origin: Option<u32>,
+    /// Stable morph-bracket slots that owned `origin` when its last anchor was
+    /// lost. A numeric origin alone can move into the following word when
+    /// segment deletion rebases anchor coordinates.
+    ///
+    /// This is execution provenance, not a separate phonological tier.
+    pub origin_morphs: SmallVec<[usize; 2]>,
 }
 
 impl Autoseg {
@@ -74,6 +80,7 @@ impl Autoseg {
             val,
             links: Links::new(),
             origin: None,
+            origin_morphs: SmallVec::new(),
         }
     }
 
@@ -82,6 +89,7 @@ impl Autoseg {
             val,
             links: anchors.into_iter().collect(),
             origin: None,
+            origin_morphs: SmallVec::new(),
         }
     }
 

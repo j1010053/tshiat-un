@@ -15,6 +15,7 @@ tshiatun --trace rules.qy words.txt
 2. [02-環境與特徵.md](02-環境與特徵.md)：環境、`#` 詞界、否定與 `α` 特徵變數。
 3. [03-旋律層與聲調.md](03-旋律層與聲調.md)：floating melody、停靠與 spell-out。
 4. [04-Lexurgy-匯入.md](04-Lexurgy-匯入.md)：`.lsc → .qy` 與目前刻意暫緩的項目。
+5. [05-stage與結構邊界.md](05-stage與結構邊界.md)：`stem`／`word`／`phrase` 執行域，以及 `+`、`.`、`#`、`##`、`||`。
 
 可直接執行的延伸範例位於 `examples/`：`8_1_tonogenesis.qy` 展示聲調，
 `8_4_compensatory.qy` 展示 `Parse`，

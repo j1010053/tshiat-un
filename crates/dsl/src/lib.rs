@@ -18,8 +18,8 @@ pub mod lexurgy;
 pub mod lower;
 pub mod parser;
 
-pub use build::build_word;
-pub use exec::{run_program, surface, StepRecord};
+pub use build::{build_phrase, build_phrases, build_word};
+pub use exec::{run_program, surface, surface_phrase, StepRecord};
 pub use lower::{lower, LowerError, Program};
 
 use tshiatun_core::lifecycle::EngineError;
@@ -39,6 +39,8 @@ pub enum DslError {
     UnknownSegment { word: String, at: usize },
     #[error("word {word:?}: no vowel nucleus (declare `Class vowel {{…}}`)")]
     NoNucleus { word: String },
+    #[error("invalid phrase input {phrase:?}: {reason}")]
+    InvalidPhrase { phrase: String, reason: String },
 }
 
 /// 一步到位:原始碼 → 可執行 Program。

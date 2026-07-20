@@ -24,8 +24,8 @@ pub struct ConversionOptions {
     pub syllables: DeferredHandling,
     pub diacritics: DeferredHandling,
     pub stress: DeferredHandling,
-    /// Captures, multiword rules, Then/Else, groups, and other syntax which cannot
-    /// yet be represented faithfully in qy.
+    /// Captures, multiword rules, groups, and other syntax which cannot yet be
+    /// represented faithfully in qy.
     pub unsupported: DeferredHandling,
 }
 
@@ -192,8 +192,11 @@ impl SourceLine {
 /// - romanizers, syllabification, advanced diacritics, stress, and unsupported
 ///   syntax follow their policy in [`ConversionOptions`].
 ///
-/// Lexurgy's distinct `$$` between-word token and `$1`/`$.1` captures are never
-/// treated as ordinary word edges; their containing statement is deferred or rejected.
+/// Lexurgy's `$$` becomes qy's `##` when used as an environment assertion, and
+/// the containing rule is emitted with `stage: phrase` so the assertion can see
+/// the adjacent word.
+/// Structural replacement/joining with `$$` and `$1`/`$.1` captures are still
+/// deferred or rejected rather than approximated.
 pub fn convert_lsc(
     source: &str,
     options: ConversionOptions,
@@ -305,6 +308,10 @@ pub fn convert_lsc(
             // A deferred statement is a complete top-level unit.  Brackets in its
             // preserved source must not leak lexical state into the next statement.
             matrix_depth = 0;
+        } else if matches!(lines[chunk.start].kind, LineKind::BlockHeader(_))
+            && statement_uses_between_word_environment(source, statement_lines)
+        {
+            transform_phrase_rule_block(source, statement_lines, &mut output, &mut matrix_depth);
         } else {
             transform_fragment(&source[start..end], &mut output, &mut matrix_depth);
         }
@@ -611,7 +618,10 @@ fn classify_line(code: &str) -> LineKind {
         return LineKind::Blank;
     }
 
-    if starts_keyword(code, "Deromanizer") || starts_keyword(code, "Romanizer") {
+    if starts_keyword(code, "Deromanizer")
+        || starts_keyword(code, "Romanizer")
+        || starts_hyphenated_keyword(code, "Romanizer")
+    {
         return LineKind::BlockHeader(Some(DeferredKind::Romanization));
     }
     if starts_keyword(code, "Syllables") {
@@ -654,8 +664,14 @@ fn starts_keyword(code: &str, keyword: &str) -> bool {
     }
     match code[keyword.len()..].chars().next() {
         None => true,
-        Some(ch) => ch.is_whitespace() || ch == ':' || ch == '-',
+        Some(ch) => ch.is_whitespace() || ch == ':',
     }
+}
+
+fn starts_hyphenated_keyword(code: &str, keyword: &str) -> bool {
+    code.get(..keyword.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(keyword))
+        && code[keyword.len()..].starts_with('-')
 }
 
 fn statement_has_stress(source: &str, lines: &[SourceLine]) -> bool {
@@ -693,10 +709,22 @@ fn statement_has_unsupported_syntax(source: &str, lines: &[SourceLine]) -> bool 
         declaration_text.push_str(code);
         declaration_text.push(' ');
 
+        if starts_keyword(code, "Then") || starts_keyword(code, "Else") {
+            let header = code.split_once(':').map_or(code, |(header, _)| header);
+            if header
+                .split_whitespace()
+                .skip(1)
+                .any(|modifier| !modifier.eq_ignore_ascii_case("propagate"))
+            {
+                // Block-local filters and ltr/rtl/defer/etc. need modifier IR;
+                // retaining a marker that qy's parser cannot honor would be a
+                // silent semantic change.
+                return true;
+            }
+        }
+
         if code.contains('\\')
             || starts_keyword(code, "include")
-            || starts_keyword(code, "Then")
-            || starts_keyword(code, "Else")
             || has_unsupported_dollar(code)
             || has_bang_outside_matrix(code)
         {
@@ -708,10 +736,12 @@ fn statement_has_unsupported_syntax(source: &str, lines: &[SourceLine]) -> bool 
         }
         if matches!(line.kind, LineKind::BlockHeader(_)) {
             let header = code.split_once(':').map_or(code, |(header, _)| header);
-            if header
-                .split_whitespace()
-                .any(|word| matches!(word, "ltr" | "rtl" | "defer" | "cleanup" | "report"))
-            {
+            if header.split_whitespace().skip(1).any(|word| {
+                ["ltr", "rtl", "defer", "cleanup"]
+                    .iter()
+                    .any(|modifier| word.eq_ignore_ascii_case(modifier))
+                    || word.starts_with('@')
+            }) {
                 return true;
             }
         }
@@ -743,7 +773,14 @@ fn has_unsupported_dollar(code: &str) -> bool {
             '$' => {
                 let rest = &code[offset + ch.len_utf8()..];
                 let next = rest.chars().next();
-                if rest.starts_with('$')
+                let repeated_between_words = rest.strip_prefix('$').is_some_and(|suffix| {
+                    suffix
+                        .chars()
+                        .next()
+                        .is_some_and(|next| matches!(next, '?' | '*' | '+'))
+                });
+                if (rest.starts_with('$')
+                    && (repeated_between_words || !code[..offset].contains('/')))
                     || next.is_some_and(|next| next.is_ascii_digit() || next == '.')
                     || (matrix_depth == 0 && next.is_some_and(char::is_alphabetic))
                 {
@@ -839,8 +876,9 @@ fn transform_fragment(fragment: &str, output: &mut String, matrix_depth: &mut us
             '$' => {
                 let rest = &fragment[offset + width..];
                 if rest.starts_with('$') {
-                    // `$$` is Lexurgy's between-word matcher, not two word edges.
-                    output.push_str("$$");
+                    // Lexurgy and qy both distinguish a real between-word seam
+                    // from an ordinary word edge, but spell it differently.
+                    output.push_str("##");
                     offset += 2;
                 } else {
                     let next = rest.chars().next();
@@ -860,6 +898,45 @@ fn transform_fragment(fragment: &str, output: &mut String, matrix_depth: &mut us
                 offset += width;
             }
         }
+    }
+}
+
+fn statement_uses_between_word_environment(source: &str, lines: &[SourceLine]) -> bool {
+    lines.iter().any(|line| line.code(source).contains("$$"))
+}
+
+fn transform_phrase_rule_block(
+    source: &str,
+    lines: &[SourceLine],
+    output: &mut String,
+    matrix_depth: &mut usize,
+) {
+    let header = lines[0];
+    let header_text = &source[header.start..header.end];
+    let newline = if header_text.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    transform_fragment(header_text, output, matrix_depth);
+    if !header_text.ends_with('\n') {
+        output.push_str(newline);
+    }
+
+    let indentation = lines
+        .iter()
+        .skip(1)
+        .find(|line| !line.code(source).is_empty())
+        .map(|line| &source[line.start..line.code_start])
+        .filter(|indentation| !indentation.is_empty())
+        .unwrap_or("    ");
+    output.push_str(indentation);
+    output.push_str("stage: phrase");
+    output.push_str(newline);
+
+    let end = lines.last().expect("a rule block has a header").end;
+    if header.end < end {
+        transform_fragment(&source[header.end..end], output, matrix_depth);
     }
 }
 
@@ -923,4 +1000,40 @@ fn comment_out_expanded(source: &str, output: &mut String) {
 
 fn sanitize_block_comment(text: &str) -> String {
     text.replace("*/", "* /")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_indented_expression_belongs_to_its_rule_chunk() {
+        let source = concat!(
+            "Symbol a\n",
+            "Class vowel {a}\n",
+            "sweep-one LTR:\n",
+            "    a => a\n",
+            "sweep-two Rtl:\n",
+            "    a => a\n",
+            "saved Defer:\n",
+            "    a => a\n",
+            "persistent Cleanup:\n",
+            "    a => a\n",
+            "element-filter @vowel:\n",
+            "    a => a\n",
+        );
+        let lines = source_lines(source);
+        let chunks = statement_chunks(source, &lines);
+
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[11].kind, LineKind::Other);
+        assert_eq!(chunks.len(), 7, "lines={lines:?}, chunks={chunks:?}");
+        assert_eq!((chunks[6].start, chunks[6].end), (10, 12));
+        assert_eq!(lines[11].end, source.len());
+
+        let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
+        assert!(converted
+            .output
+            .ends_with("/* lexurgy-deferred |     a => a */\n"));
+    }
 }

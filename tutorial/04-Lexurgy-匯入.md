@@ -16,20 +16,30 @@ tshiatun convert lexurgy --strict input.lsc > output.qy
 | Lexurgy | qy |
 | --- | --- |
 | `$`（詞界） | `#` |
+| `$$`（環境中的跨詞接縫） | `##` |
 | `$Place`（feature variable） | `αPlace` |
+| `Then:` | `Then:`（前一 leaf commit 後再執行） |
+| `Else:` | `Else:`（採第一個有 match 的分支） |
 | `[!vel]` | `[!vel]` |
 | `/` 正環境 | `/` 正環境 |
 | `//` 排除環境 | `//` 排除環境 |
 
+含有同一實體行、無 repeater 的裸環境 `$$` 之 rule block，會自動加入
+`stage: phrase`。普通音段相鄰仍不能越過詞縫；只有規則明寫的 `##` 會授權
+該次跨詞匹配。`$$?`／`$$*`／`$$+` 與跨行 environment 目前會明確 defer。
+
 線性／音段子集支援 `Feature`、`Symbol`、平面 `Class`、特徵矩陣、量詞、
-有序 alternatives、filter、propagate、簡單附加符號，以及不會增加音段數的
-literal replacement。
+有序 alternatives、filter、propagate、`Then:`／`Else:` block、簡單附加符號，
+以及不會增加音段數的 literal replacement。同一平坦 block 只能使用一種
+separator；混合 `Then:` 與 `Else:` 必須等待括號 group 支援。`Else:` 判斷的是
+match，不是輸出是否改變，所以 `a => a` 也會阻止後續 `Else:`。
 
 ## 有意暫緩的功能
 
 下列項目不會被靜默近似：Deromanizer／Romanizer、stress、syllable feature、
-autosegment `Element`、capture、跨詞 `$$`、Then／Else、group、數值量詞範圍、
-方向控制與進階附加符號。遇到它們時，先檢查 warning 或以 `--strict` 固定拒絕。
+autosegment `Element`、capture、以 `$$` 作結構替換／接詞、括號 group、數值量詞
+範圍、方向控制與進階附加符號。遇到它們時，先檢查 warning 或以 `--strict`
+固定拒絕。
 
 匯入後應用 `--trace` 比對每條規則，而不只比對最後字串；這能最快找出 lexical
 inventory、韻律解析或尚未支援語法造成的差異。

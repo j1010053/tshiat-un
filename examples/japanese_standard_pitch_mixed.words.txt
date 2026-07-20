@@ -1,2 +1,2 @@
-/* `B` is the explicit interword test marker; see japanese_standard_pitch_mixed.qy. */
-kaáNBka
+/* Whitespace is the real pword seam; the phrase rule matches it with `##`. */
+kaáN ka
