@@ -119,7 +119,11 @@ impl BlockFrame {
             return Err("empty block");
         }
         Ok(match self.kind {
-            None => self.elements.into_iter().next().expect("one element checked"),
+            None => self
+                .elements
+                .into_iter()
+                .next()
+                .expect("one element checked"),
             Some(BlockBoundary::Then) => RuleBlock::Sequential(self.elements),
             Some(BlockBoundary::Else) => RuleBlock::FirstMatching(self.elements),
         })
@@ -587,15 +591,19 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
     )
     .then_ignore(just(Tok::Colon))
     .then(choice((
-        just(Tok::LBrace).then_ignore(end()).map(|_| (None::<Stmt>, true)),
+        just(Tok::LBrace)
+            .then_ignore(end())
+            .map(|_| (None::<Stmt>, true)),
         stmt().or_not().map(|inline| (inline, false)),
     )))
-    .map(|((kind, propagate), (inline, open_group))| Line::BlockBoundary {
-        kind,
-        propagate,
-        inline,
-        open_group,
-    });
+    .map(
+        |((kind, propagate), (inline, open_group))| Line::BlockBoundary {
+            kind,
+            propagate,
+            inline,
+            open_group,
+        },
+    );
 
     // A block-group delimiter is a line that is *only* `{` or `}` (require end()
     // inside so a set like `{i, e}` cleanly falls through to `stmt`).
