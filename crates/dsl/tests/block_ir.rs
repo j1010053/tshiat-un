@@ -234,3 +234,36 @@ two-sources:
         vec![Some(0), Some(0)]
     );
 }
+
+// --- brace grouping (nested Then:/Else:) ---
+
+#[test]
+fn braces_group_a_then_seq_inside_an_else() {
+    // FirstMatching[ Sequential[a=>b, b=>c], Sequential[u=>o, o=>a] ] — the
+    // engine analogue of Lexurgy's parenthesised TestBlocks case, using `{ }`.
+    let rule = "foo:\n    {\n        a => b\n        Then: b => c\n    }\n    Else: {\n        u => o\n        Then: o => a\n    }\n";
+    assert_eq!(change_word(rule, "ababa"), "ccccc"); // group 1 matches -> its whole Then-seq
+    assert_eq!(change_word(rule, "uou"), "aaa"); // group 1 no match -> Else group 2
+    assert_eq!(change_word(rule, "cc"), "cc"); // neither matches -> unchanged
+}
+
+#[test]
+fn first_block_element_can_be_a_brace_group() {
+    // `{ Then-seq } Else: leaf` — first element is itself a group (impossible in
+    // a flat/ungrouped block).
+    let rule = "foo:\n    {\n        a => b\n        Then: b => c\n    }\n    Else: u => o\n";
+    assert_eq!(change_word(rule, "aaa"), "ccc"); // group matches -> Sequential
+    assert_eq!(change_word(rule, "uu"), "oo"); // group no match -> Else leaf
+}
+
+#[test]
+fn unmatched_braces_are_rejected() {
+    assert!(compile(&format!("{INVENTORY}\nfoo:\n    {{\n        a => b\n")).is_err());
+    assert!(compile(&format!("{INVENTORY}\nfoo:\n    a => b\n    }}\n")).is_err());
+}
+
+#[test]
+fn set_braces_still_parse_as_sets_not_groups() {
+    // `{a, b}` on a statement line is a set, not a block group.
+    assert_eq!(change_word("foo:\n    {a, b} => c\n", "abab"), "cccc");
+}
