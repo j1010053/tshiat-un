@@ -195,8 +195,8 @@ pub enum OrdinalAst {
 /// Ordinary expressions form a `Simultaneous` leaf. `Then:` and `Else:` build
 /// `Sequential` and `FirstMatching` nodes respectively; unparenthesized source
 /// may not mix those two node kinds. `Propagate` modifies the block immediately
-/// following a boundary. The recursive shape is ready for the later grouped
-/// block parser without another execution-model change.
+/// following a boundary. Brace-grouped source is parsed recursively into this
+/// shape; indentation remains presentation-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleBlock<T> {
     Simultaneous(Vec<T>),

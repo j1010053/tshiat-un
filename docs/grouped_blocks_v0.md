@@ -4,11 +4,13 @@
 > owner 裁定:**用大括號 `{ }` 分組**,巢狀深度 = **括號巢狀深度**(寬鬆——只比較深淺,
 > **不靠縮排**);縮排純為可讀性。
 
-## 現況缺口
-`RuleBlock` IR 已遞迴(`Leaf`/`Sequential`/`FirstMatching`/`Propagate`),但 parser
-(`parse_lines`)是**扁平**——`start_then`/`start_else` 只在單層 `rule.body` 疊,
-巢狀/混合 Then:/Else: 目前報 `cannot mix Then: and Else: at one ungrouped block level`
-(此為忠於 Lexurgy 的 `LscMixedBlock`;缺的只是 group 語法)。
+## 實作狀態（2026-07-30）
+
+已完成。`RuleBlock` IR 與 `parse_lines` 都支援遞迴
+(`Leaf`/`Sequential`/`FirstMatching`/`Propagate`)；parser 以 brace-depth stack
+建立巢狀 block。只有在**同一個未分組層級**混寫 `Then:`／`Else:` 才報
+`cannot mix Then: and Else: at one ungrouped block level`，這是保留的
+`LscMixedBlock` 語意，不是 grouped-block 缺口。
 
 ## 語法:`{ }` 分組(對映 Lexurgy `( block )`,改用大括號)
 ```
@@ -41,15 +43,16 @@ parser 逐行組裝時,「整行為 `{`/`}`」或「boundary 尾接 `{`」視為
 parser 不管縮排;但為可讀性,編輯器在 `{` 後自動 +4、`}` 前 -4,讓人眼看到層級。
 （解析寬鬆、顯示嚴格。）
 
-## 實作(parse_lines 堆疊式 builder)
+## 實作(parse_lines 堆疊式 builder，已完成)
 1. `line_parser`:新增「整行 `{`」→ `Line::GroupOpen`、「整行 `}`」→ `Line::GroupClose`;
    `Then:`/`Else:` 可尾接 `{`(inline group open)。
 2. `parse_lines`:維持 block builder **堆疊**——`{` push 新巢狀 block,`}` pop 後將其
    併為父的一個 blockElement;statement/boundary 作用於堆疊頂。同層仍不得混
    Then/Else(保留現行錯誤)。
-3. codegen/round-trip 端(工作台 `.lang` 側)後續對接。
+3. 工作台 `.lang` 的 `PhonBlock` codegen 已對接 `{ }`；扁平單層仍輸出無 braces，
+   巢狀輸出由 Tshiatūn parser 端到端收下。
 
 ## 界線
-- 本檔只定 `.qy`(引擎)側 grouped block。工作台 `.lang` 的 `PhonBlock` 已能表達巢狀,
-  codegen 對接 `{ }` 形式為後續。
-- Propagate 修飾與 group 的組合、group 內 Scan 等邊角另議。
+- `.qy` grouped block 與工作台 `.lang` `PhonBlock` codegen 已貫通；`propagate`
+  與 group 的組合亦有回歸測試。
+- 編輯器自動縮排仍是 UI 待辦；group 內 Scan 尚未另立專項相容性證明。
