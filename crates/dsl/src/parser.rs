@@ -100,7 +100,7 @@ impl BlockFrame {
         }
         self.propagate_next = propagate;
         if let Some(statement) = inline {
-            self.pending = Some(RuleBlock::Simultaneous(vec![statement]));
+            self.leaf.push(statement);
         }
         Ok(())
     }

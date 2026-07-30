@@ -283,6 +283,52 @@ fn body_of(rule: &str) -> RuleBlock<Stmt> {
 }
 
 #[test]
+fn inline_then_statement_keeps_following_statements_in_the_same_leaf() {
+    let rule = "foo:\n    a => b\n    Then: b => c\n    c => u\n";
+
+    match body_of(rule) {
+        RuleBlock::Sequential(groups) => {
+            assert_eq!(groups.len(), 2);
+            assert!(matches!(&groups[0], RuleBlock::Simultaneous(v) if v.len() == 1));
+            assert!(matches!(&groups[1], RuleBlock::Simultaneous(v) if v.len() == 2));
+        }
+        other => panic!("expected Sequential[leaf, leaf], got {other:?}"),
+    }
+
+    // Both statements after Then: read the same snapshot, so c => u must not
+    // observe the c produced by b => c.
+    assert_eq!(change_word(rule, "a"), "c");
+}
+
+#[test]
+fn inline_else_statement_keeps_following_statements_in_the_same_leaf() {
+    let rule = "foo:\n    a => b\n    Else: u => o\n    o => c\n";
+
+    match body_of(rule) {
+        RuleBlock::FirstMatching(groups) => {
+            assert_eq!(groups.len(), 2);
+            assert!(matches!(&groups[0], RuleBlock::Simultaneous(v) if v.len() == 1));
+            assert!(matches!(&groups[1], RuleBlock::Simultaneous(v) if v.len() == 2));
+        }
+        other => panic!("expected FirstMatching[leaf, leaf], got {other:?}"),
+    }
+
+    // The second alternative is one simultaneous leaf; o => c cannot observe
+    // the o produced by u => o.
+    assert_eq!(change_word(rule, "u"), "o");
+}
+
+#[test]
+fn statement_after_a_closed_group_still_requires_a_boundary() {
+    let source = format!("{INVENTORY}\nfoo:\n    {{\n        a => b\n    }}\n    c => u\n");
+    let tokens = lex_lines(&source).expect("lex");
+    let error = parse_lines(&tokens).expect_err("closed group must require a boundary");
+    assert!(error
+        .msg
+        .contains("statement cannot follow a `}` group without a Then:/Else: boundary"));
+}
+
+#[test]
 fn braces_else_is_first_matching_not_sequential() {
     // Discriminator the surface-only tests above DON'T catch: an Else whose
     // second group would further change group 1's output *if it ran*.
