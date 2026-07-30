@@ -26,8 +26,138 @@ enum Line {
         kind: BlockBoundary,
         propagate: bool,
         inline: Option<Stmt>,
+        /// `Else: {` — an inline `{` opens a group for the following element.
+        open_group: bool,
     },
     Stmt(Stmt),
+    /// `{` / `}` on their own line: brace grouping for nested Then:/Else: blocks.
+    GroupOpen,
+    GroupClose,
+}
+
+/// A brace-block builder frame (grouped `Then:`/`Else:` via `{ }`, one frame per
+/// brace depth). `leaf` accumulates the current Simultaneous element; `pending`
+/// holds a just-closed group awaiting a boundary or finalize; `elements` are the
+/// completed blockElements; `kind` fixes the whole level to Sequential or
+/// FirstMatching (mixing is rejected, exactly like Lexurgy without grouping).
+struct BlockFrame {
+    elements: Vec<RuleBlock<Stmt>>,
+    kind: Option<BlockBoundary>,
+    leaf: Vec<Stmt>,
+    pending: Option<RuleBlock<Stmt>>,
+    propagate_next: bool,
+}
+
+impl BlockFrame {
+    fn new(inline: Option<Stmt>) -> Self {
+        BlockFrame {
+            elements: Vec::new(),
+            kind: None,
+            leaf: inline.into_iter().collect(),
+            pending: None,
+            propagate_next: false,
+        }
+    }
+
+    fn flush_element(&mut self) {
+        let el = if let Some(group) = self.pending.take() {
+            group
+        } else if !self.leaf.is_empty() {
+            RuleBlock::Simultaneous(std::mem::take(&mut self.leaf))
+        } else {
+            return;
+        };
+        let el = if std::mem::take(&mut self.propagate_next) {
+            RuleBlock::Propagate(Box::new(el))
+        } else {
+            el
+        };
+        self.elements.push(el);
+    }
+
+    fn push_stmt(&mut self, statement: Stmt) -> Result<(), &'static str> {
+        if self.pending.is_some() {
+            return Err("statement cannot follow a `}` group without a Then:/Else: boundary");
+        }
+        self.leaf.push(statement);
+        Ok(())
+    }
+
+    fn boundary(
+        &mut self,
+        kind: BlockBoundary,
+        propagate: bool,
+        inline: Option<Stmt>,
+    ) -> Result<(), &'static str> {
+        self.flush_element();
+        if self.elements.is_empty() {
+            return Err("Then:/Else: must follow a non-empty block");
+        }
+        match self.kind {
+            None => self.kind = Some(kind),
+            Some(existing) if existing == kind => {}
+            Some(_) => return Err("cannot mix Then: and Else: at one ungrouped block level"),
+        }
+        self.propagate_next = propagate;
+        if let Some(statement) = inline {
+            self.leaf.push(statement);
+        }
+        Ok(())
+    }
+
+    fn can_open_group(&self) -> Result<(), &'static str> {
+        if !self.leaf.is_empty() || self.pending.is_some() {
+            Err("`{` group must start a fresh block element (after `{`, a boundary, or nothing)")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finalize(mut self) -> Result<RuleBlock<Stmt>, &'static str> {
+        self.flush_element();
+        if self.elements.is_empty() {
+            return Err("empty block");
+        }
+        Ok(match self.kind {
+            None => self
+                .elements
+                .into_iter()
+                .next()
+                .expect("one element checked"),
+            Some(BlockBoundary::Then) => RuleBlock::Sequential(self.elements),
+            Some(BlockBoundary::Else) => RuleBlock::FirstMatching(self.elements),
+        })
+    }
+}
+
+/// Finalize the current rule's brace-block stack into its body. `stack` must be
+/// a single frame (all `{` closed); a deeper stack means an unclosed `{`.
+fn finalize_block(
+    file: &mut FileAst,
+    stack: &mut Vec<BlockFrame>,
+    lineno: usize,
+) -> Result<(), ParseError> {
+    if stack.is_empty() {
+        return Ok(());
+    }
+    if stack.len() != 1 {
+        return Err(ParseError {
+            line: lineno,
+            msg: "unclosed `{` group".into(),
+        });
+    }
+    let block = stack
+        .pop()
+        .expect("len == 1")
+        .finalize()
+        .map_err(|msg| ParseError {
+            line: lineno,
+            msg: msg.into(),
+        })?;
+    if let Some(rule) = file.rules.last_mut() {
+        rule.body = block;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,12 +590,25 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
             .map(|modifier| modifier.is_some()),
     )
     .then_ignore(just(Tok::Colon))
-    .then(stmt().or_not())
-    .map(|((kind, propagate), inline)| Line::BlockBoundary {
-        kind,
-        propagate,
-        inline,
-    });
+    .then(choice((
+        just(Tok::LBrace)
+            .then_ignore(end())
+            .map(|_| (None::<Stmt>, true)),
+        stmt().or_not().map(|inline| (inline, false)),
+    )))
+    .map(
+        |((kind, propagate), (inline, open_group))| Line::BlockBoundary {
+            kind,
+            propagate,
+            inline,
+            open_group,
+        },
+    );
+
+    // A block-group delimiter is a line that is *only* `{` or `}` (require end()
+    // inside so a set like `{i, e}` cleanly falls through to `stmt`).
+    let group_open = just(Tok::LBrace).then_ignore(end()).to(Line::GroupOpen);
+    let group_close = just(Tok::RBrace).then_ignore(end()).to(Line::GroupClose);
 
     choice((
         decl().map(Line::Decl),
@@ -473,6 +616,8 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         spellout_header,
         spellout_entry().map(Line::SpelloutEntry),
         block_boundary,
+        group_open,
+        group_close,
         stmt().map(Line::Stmt),
         header,
     ))
@@ -483,6 +628,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
 pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
     let mut file = FileAst::default();
     let p = line_parser();
+    let mut stack: Vec<BlockFrame> = Vec::new();
     for (i, toks) in lines.iter().enumerate() {
         let lineno = i + 1; // 空行已濾除,此為邏輯行號
         let parsed = p.parse(toks.clone()).map_err(|errs| ParseError {
@@ -494,6 +640,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
         })?;
         match parsed {
             Line::Decl(d) => {
+                finalize_block(&mut file, &mut stack, lineno)?;
                 if !file.rules.is_empty() {
                     return Err(ParseError {
                         line: lineno,
@@ -508,15 +655,18 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 propagate,
                 inline,
             } => {
+                finalize_block(&mut file, &mut stack, lineno)?;
                 file.rules.push(RuleAst {
                     name,
                     scan: None,
                     filter,
                     propagate,
-                    body: RuleBlock::first(inline.into_iter().collect()),
+                    body: RuleBlock::default(),
                 });
+                stack = vec![BlockFrame::new(inline)];
             }
             Line::SpelloutHeader => {
+                finalize_block(&mut file, &mut stack, lineno)?;
                 file.spellout = Some(SpelloutAst::default());
             }
             Line::SpelloutEntry(e) => match file.spellout.as_mut() {
@@ -534,6 +684,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 },
             },
             Line::ScanHeader(head) => {
+                finalize_block(&mut file, &mut stack, lineno)?;
                 let name = format!("Scan({} along {})", head.tier, head.along);
                 file.rules.push(RuleAst {
                     name,
@@ -547,50 +698,95 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 kind,
                 propagate,
                 inline,
+                open_group,
             } => {
-                let Some(rule) = file.rules.last_mut() else {
-                    return Err(ParseError {
-                        line: lineno,
-                        msg: format!("{kind:?} outside of any rule"),
-                    });
-                };
-                if rule.scan.is_some() {
+                if file.rules.last().is_some_and(|rule| rule.scan.is_some()) {
                     return Err(ParseError {
                         line: lineno,
                         msg: format!("{kind:?} is not valid inside a Scan block"),
                     });
                 }
-                let mixed = matches!(
-                    (&rule.body, kind),
-                    (RuleBlock::Sequential(_), BlockBoundary::Else)
-                        | (RuleBlock::FirstMatching(_), BlockBoundary::Then)
-                );
-                let accepted = match kind {
-                    BlockBoundary::Then => rule.body.start_then(inline, propagate),
-                    BlockBoundary::Else => rule.body.start_else(inline, propagate),
-                };
-                if !accepted {
-                    return Err(ParseError {
-                        line: lineno,
-                        msg: if mixed {
-                            "cannot mix Then: and Else: at one ungrouped block level".into()
-                        } else {
-                            format!("{kind:?} must follow a non-empty block")
-                        },
-                    });
+                {
+                    let Some(frame) = stack.last_mut() else {
+                        return Err(ParseError {
+                            line: lineno,
+                            msg: format!("{kind:?} outside of any rule"),
+                        });
+                    };
+                    frame
+                        .boundary(kind, propagate, inline)
+                        .map_err(|msg| ParseError {
+                            line: lineno,
+                            msg: msg.into(),
+                        })?;
+                }
+                if open_group {
+                    stack
+                        .last()
+                        .expect("frame present")
+                        .can_open_group()
+                        .map_err(|msg| ParseError {
+                            line: lineno,
+                            msg: msg.into(),
+                        })?;
+                    stack.push(BlockFrame::new(None));
                 }
             }
-            Line::Stmt(s) => match file.rules.last_mut() {
-                Some(r) => r.body.push_statement(s),
-                None => {
+            Line::GroupOpen => {
+                let Some(frame) = stack.last() else {
+                    return Err(ParseError {
+                        line: lineno,
+                        msg: "`{` outside of a rule block".into(),
+                    });
+                };
+                frame.can_open_group().map_err(|msg| ParseError {
+                    line: lineno,
+                    msg: msg.into(),
+                })?;
+                stack.push(BlockFrame::new(None));
+            }
+            Line::GroupClose => {
+                if stack.len() < 2 {
+                    return Err(ParseError {
+                        line: lineno,
+                        msg: "unmatched `}`".into(),
+                    });
+                }
+                let sub = stack
+                    .pop()
+                    .expect("len >= 2")
+                    .finalize()
+                    .map_err(|msg| ParseError {
+                        line: lineno,
+                        msg: msg.into(),
+                    })?;
+                stack.last_mut().expect("parent frame").pending = Some(sub);
+            }
+            Line::Stmt(s) => {
+                if let Some(rule) = file.rules.last_mut() {
+                    if rule.scan.is_some() {
+                        rule.body.push_statement(s);
+                    } else if let Some(frame) = stack.last_mut() {
+                        frame.push_stmt(s).map_err(|msg| ParseError {
+                            line: lineno,
+                            msg: msg.into(),
+                        })?;
+                    } else {
+                        return Err(ParseError {
+                            line: lineno,
+                            msg: "statement outside of a rule block".into(),
+                        });
+                    }
+                } else {
                     return Err(ParseError {
                         line: lineno,
                         msg: "statement outside of any rule".into(),
-                    })
+                    });
                 }
-            },
+            }
         }
     }
+    finalize_block(&mut file, &mut stack, lines.len().max(1))?;
     if let Some(rule) = file.rules.iter().find(|rule| !rule.body.is_well_formed()) {
         return Err(ParseError {
             line: lines.len().max(1),
