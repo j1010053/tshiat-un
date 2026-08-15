@@ -92,9 +92,7 @@ pub fn spell_out(w: &Word, env: &Env, spec: &SpelloutSpec) -> Result<String, Eng
             match vals.len() {
                 0 => {
                     // 殘餘 Ø:查 empty 落值(bare = 不帶)
-                    if let Some((_, Some(v))) =
-                        spec.empty.iter().find(|(n, _)| *n == tname)
-                    {
+                    if let Some((_, Some(v))) = spec.empty.iter().find(|(n, _)| *n == tname) {
                         // 只在音段確實有該層錨點時落值(onset 無莫拉 = 無錨點,不帶)
                         let has_anchor = match t.anchor {
                             Level::Segment => true,
@@ -117,12 +115,7 @@ pub fn spell_out(w: &Word, env: &Env, spec: &SpelloutSpec) -> Result<String, Eng
                         .find(|(n, c, _)| *n == tname && *c == vals);
                     match hit {
                         Some((_, _, name)) => out.push_str(&format!("[{name}]")),
-                        None => {
-                            return Err(EngineError::ContourUnmapped {
-                                tier: tname,
-                                at: i,
-                            })
-                        }
+                        None => return Err(EngineError::ContourUnmapped { tier: tname, at: i }),
                     }
                 }
             }
@@ -187,8 +180,14 @@ mod tests {
     fn contour_lookup_and_d27_error() {
         let (env, mut w, tone, h, l, _m) = setup();
         let m0 = AnchorRef::new(Level::Mora, 0);
-        w.tier_mut(tone).unwrap().seq.push(Autoseg::linked(h, vec![m0]));
-        w.tier_mut(tone).unwrap().seq.push(Autoseg::linked(l, vec![m0]));
+        w.tier_mut(tone)
+            .unwrap()
+            .seq
+            .push(Autoseg::linked(h, vec![m0]));
+        w.tier_mut(tone)
+            .unwrap()
+            .seq
+            .push(Autoseg::linked(l, vec![m0]));
         let bare = SpelloutSpec {
             order: vec![tone],
             ..Default::default()

@@ -17,11 +17,11 @@ pub mod notation;
 pub mod prosody;
 pub mod word;
 
+pub use domain::{DaughterLoss, DomainDef, DomainRegistry};
 pub use feature::{FeatBit, FeatBits, FeatureRegistry};
 pub use intern::{SymId, SymTable, ValId, ValTable};
-pub use domain::{DaughterLoss, DomainDef, DomainRegistry};
-pub use inventory::Inventory;
 pub use invariant::{check_word, InvariantIssue, Severity};
+pub use inventory::Inventory;
 pub use melody::{Autoseg, Links, MelodyTier, OnAnchorLoss, OnStray, TierPolicies, Visibility};
 pub use prosody::{AnchorRef, Level, ProsodyLayers, Span, StaleFlags};
 pub use word::{Bracket, MorphUnit, Seg, Word};

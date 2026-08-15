@@ -48,7 +48,14 @@ pub fn render_prosody(w: &Word) -> String {
     for (level, spans) in layers {
         for (i, s) in spans.iter().enumerate() {
             let empty = if s.is_empty_node() { "∅" } else { "" };
-            parts.push(format!("{}{}[{},{}){}", level.glyph(), i, s.lo, s.hi, empty));
+            parts.push(format!(
+                "{}{}[{},{}){}",
+                level.glyph(),
+                i,
+                s.lo,
+                s.hi,
+                empty
+            ));
         }
     }
     parts.join(" ")

@@ -5,9 +5,9 @@
 //! 型態括號(8.5)由測試注入(詞條載入層);8.4 的 WBP 莫拉自步驟 7 起由 Parse 宣告產生。
 
 use tshiatun_core::lifecycle::has_error;
+use tshiatun_core::repr::notation;
 use tshiatun_core::repr::prosody::{AnchorRef, Level};
 use tshiatun_core::repr::word::{Bracket, MorphUnit, Word};
-use tshiatun_core::repr::notation;
 use tshiatun_dsl::{build_word, compile, run_program, Program};
 
 fn render(p: &Program, w: &Word) -> String {
@@ -89,7 +89,11 @@ fn dsl_8_4_compensatory_lengthening() {
 
     assert_eq!(notation::render_prosody(&out), "σ0[0,1) μ0[0,1) μ1[0,1)");
     assert_eq!(
-        out.prosody.moras.iter().filter(|m| m.contains_idx(0)).count(),
+        out.prosody
+            .moras
+            .iter()
+            .filter(|m| m.contains_idx(0))
+            .count(),
         2,
         "a 承兩莫拉 = 長元音(spell-out 渲染 aː 是步驟 6 的事)"
     );
@@ -100,7 +104,7 @@ fn dsl_8_4_compensatory_lengthening() {
 fn dsl_8_5_atr_bidirectional_within_stem() {
     let p = compile(include_str!("../../../examples/8_5_atr.qy")).unwrap();
     let mut w = build_word(&p, "papipa").unwrap(); // μ0(a) μ1(i,+atrsrc) μ2(a)
-    // 型態括號(詞條載入層):stem = 前兩音節(segments [0,4));μ2 在括號外
+                                                   // 型態括號(詞條載入層):stem = 前兩音節(segments [0,4));μ2 在括號外
     w.morph.push(Bracket {
         unit: MorphUnit::Stem,
         lo: 0,

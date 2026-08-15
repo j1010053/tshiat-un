@@ -297,7 +297,14 @@ mod tests {
         fl.origin = Some(1); // 原位 μ1
         w.tier_mut(TONE).unwrap().seq.push(fl);
         // linked-only:μ1 是 Ø 刻度 → first-empty = μ0
-        let l = ticks(&w, TONE, Level::Mora, ScanDir::FromLeft, Enumerate::LinkedOnly).unwrap();
+        let l = ticks(
+            &w,
+            TONE,
+            Level::Mora,
+            ScanDir::FromLeft,
+            Enumerate::LinkedOnly,
+        )
+        .unwrap();
         assert!(l[1].cluster.is_empty());
         // over all:μ1 刻度含浮游 H
         let a = ticks(&w, TONE, Level::Mora, ScanDir::FromLeft, Enumerate::All).unwrap();

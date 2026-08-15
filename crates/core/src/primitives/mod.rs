@@ -164,7 +164,9 @@ mod tests {
     }
 
     fn no_error_issues(w: &Word) -> bool {
-        check_word(w).iter().all(|i| i.severity() != Severity::Error)
+        check_word(w)
+            .iter()
+            .all(|i| i.severity() != Severity::Error)
     }
 
     proptest! {

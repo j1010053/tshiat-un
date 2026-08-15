@@ -50,7 +50,10 @@ impl FeatBits {
     /// 以 `mask` 界定的特徵欄位整體改值:清掉舊值位、放入新值位。
     /// 同化(`[nasal] => [$place]`)的位元運算基礎。
     pub fn set_field(self, mask: FeatBits, value: FeatBits) -> FeatBits {
-        debug_assert!(mask.contains(value), "value bits must lie within field mask");
+        debug_assert!(
+            mask.contains(value),
+            "value bits must lie within field mask"
+        );
         self.minus(mask).union(value.intersect(mask))
     }
 }

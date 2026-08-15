@@ -126,11 +126,6 @@ fn compensatory_lengthening_state_sequence() {
     );
     assert_eq!(notation::render_prosody(&w), "σ0[0,1) μ0[0,1) μ1[0,1)");
     // a 現有兩個莫拉 → spell-out 時渲染為 aː(步驟 6 的事)
-    let bearing: usize = w
-        .prosody
-        .moras
-        .iter()
-        .filter(|m| m.contains_idx(0))
-        .count();
+    let bearing: usize = w.prosody.moras.iter().filter(|m| m.contains_idx(0)).count();
     assert_eq!(bearing, 2);
 }

@@ -22,11 +22,7 @@ pub enum EngineError {
 
     /// 旋律 Action 的 `seq_idx` 超出該 tier 的自體段序列長度(索引指凍結前狀態)。
     #[error("seq index {idx} out of range in tier {tier:?} (len {len})")]
-    SeqIndexOutOfRange {
-        tier: SymId,
-        idx: usize,
-        len: usize,
-    },
+    SeqIndexOutOfRange { tier: SymId, idx: usize, len: usize },
 
     /// 韻律 Action 指名的節點超出該層 Span 數。
     #[error("prosody node {node} out of range at level {level:?} (len {len})")]
@@ -42,15 +38,13 @@ pub enum EngineError {
 
     /// `Insert` 的插入位置 `at` 超出序列長度 +1(允許等於 len = append)。
     #[error("insert position {at} out of range in tier {tier:?} (len {len})")]
-    InsertPosOutOfRange {
-        tier: SymId,
-        at: usize,
-        len: usize,
-    },
+    InsertPosOutOfRange { tier: SymId, at: usize, len: usize },
 
     /// `Release` 的 target 落在區間內部,縮減會把連續 Span 一分為二(韻律=連續區間,I2)。
     /// 中間挖洞非原語職責;呼叫端應改以兩個節點表達,或此為規則設計錯。
-    #[error("release target {target} is interior to node {node} at level {level:?}; would split span")]
+    #[error(
+        "release target {target} is interior to node {node} at level {level:?}; would split span"
+    )]
     ReleaseWouldSplit {
         level: Level,
         node: usize,

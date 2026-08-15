@@ -9,7 +9,11 @@ fn prosody_chain_registers_custom_domain_i14() {
         "Prosody mora < syllable < colon < pword\nSymbol a\nClass vowel {a}\nMelody tone {H} anchor colon\n",
     )
     .unwrap();
-    let colon = p.env.domains.by_name("colon").expect("custom domain registered");
+    let colon = p
+        .env
+        .domains
+        .by_name("colon")
+        .expect("custom domain registered");
     assert!(matches!(colon, Level::Custom(_)));
     assert_eq!(p.tiers[0].anchor, colon); // Melody 錨定自定域
     assert_eq!(p.env.domains.by_name("mora"), Some(Level::Mora)); // 內建不重複註冊

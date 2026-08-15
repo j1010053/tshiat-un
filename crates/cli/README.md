@@ -85,7 +85,7 @@ Spell-out:
     contour tone:{H L} => falling
 ```
 
-完整語法:`docs/02_語法規格_v0.3.md`;範例:`examples/8_1`–`8_6`(音變教科書六案)。
+完整語法:`docs/specifications/02_語法規格_v0.3.md`;範例:`examples/8_1`–`8_6`(音變教科書六案)。
 
 ## 語意要點
 

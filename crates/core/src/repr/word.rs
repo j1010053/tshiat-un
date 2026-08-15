@@ -2,7 +2,6 @@
 /// Complete phonological representation operated on by the sound change engine.
 /// Usually corresponds to one prosodic word,
 /// but may temporarily represent larger prosodic domains during phrase-level operations.
-
 use super::feature::FeatBits;
 use super::intern::SymId;
 use super::melody::MelodyTier;

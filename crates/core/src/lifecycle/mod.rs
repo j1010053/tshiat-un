@@ -223,7 +223,7 @@ mod tests {
             w.skeleton.push(Seg::new(SymId(i), FeatBits::EMPTY));
         }
         w.prosody.moras.push(Span::new(0, 3)); // 涵蓋 seg 0,1,2
-        // 縮右端:release target 2 → [0,3)→[0,2)
+                                               // 縮右端:release target 2 → [0,3)→[0,2)
         let w2 = commit(
             &w,
             &[Action::Release {

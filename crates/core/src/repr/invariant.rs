@@ -186,12 +186,7 @@ fn check_prosody(w: &Word, out: &mut Vec<InvariantIssue>) {
 }
 
 /// 各層共通:排序、範圍、空節點回報。
-fn check_layer_common(
-    level: Level,
-    spans: &[Span],
-    lower_len: u32,
-    out: &mut Vec<InvariantIssue>,
-) {
+fn check_layer_common(level: Level, spans: &[Span], lower_len: u32, out: &mut Vec<InvariantIssue>) {
     for (i, s) in spans.iter().enumerate() {
         if i > 0 {
             let p = &spans[i - 1];

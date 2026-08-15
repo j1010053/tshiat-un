@@ -39,9 +39,13 @@ fn extract(src: &str) -> Vec<Case> {
     let mut cases = Vec::new();
     let chunks: Vec<&str> = src.split("lsc(").skip(1).collect();
     for chunk in chunks {
-        let Some(q1) = chunk.find("\"\"\"") else { continue };
+        let Some(q1) = chunk.find("\"\"\"") else {
+            continue;
+        };
         let body = &chunk[q1 + 3..];
-        let Some(q2) = body.find("\"\"\"") else { continue };
+        let Some(q2) = body.find("\"\"\"") else {
+            continue;
+        };
         let rules = body[..q2]
             .lines()
             .map(str::trim)
@@ -50,16 +54,17 @@ fn extract(src: &str) -> Vec<Case> {
         let rest = &body[q2 + 3..];
         let mut pairs = Vec::new();
         for line in rest.lines() {
-            let Some(sb) = line.find(") shouldBe ") else { continue };
+            let Some(sb) = line.find(") shouldBe ") else {
+                continue;
+            };
             let head = &line[..sb];
             let Some(op) = head.find("(\"") else { continue };
             let input = &head[op + 2..];
-            let Some(input) = input.strip_suffix('"') else { continue };
+            let Some(input) = input.strip_suffix('"') else {
+                continue;
+            };
             let tail = &line[sb + ") shouldBe ".len()..].trim();
-            let Some(expected) = tail
-                .strip_prefix('"')
-                .and_then(|t| t.strip_suffix('"'))
-            else {
+            let Some(expected) = tail.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
                 continue;
             };
             if input.contains(['"', ' ']) {
@@ -101,8 +106,8 @@ fn convert(rules: &str) -> Option<String> {
             None => (rest.trim(), None),
             Some((r, e)) => (r.trim(), Some(e.trim())),
         };
-        let rhs_ok = rhs == "*"
-            || (rhs.chars().count() == 1 && rhs.chars().next().unwrap().is_alphabetic());
+        let rhs_ok =
+            rhs == "*" || (rhs.chars().count() == 1 && rhs.chars().next().unwrap().is_alphabetic());
         if !rhs_ok {
             return None;
         }
@@ -235,5 +240,8 @@ fn lexurgy_golden_subset_matches_expected() {
         failures.len(),
         failures.join("\n\n")
     );
-    assert!(attempted >= 8, "expected a meaningful subset, got {attempted}");
+    assert!(
+        attempted >= 8,
+        "expected a meaningful subset, got {attempted}"
+    );
 }
