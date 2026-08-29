@@ -313,6 +313,17 @@ fn check_link_shift_directly() {
 }
 
 #[test]
+fn spaced_multi_segment_insertion_is_rejected_with_helpful_hint() {
+    let error = compile(&format!("{INVENTORY}\nsuf:\n    * => e r / _ #\n"))
+        .expect_err("space-separated output is a sequence mismatch");
+    let msg = error.to_string();
+    assert!(
+        msg.contains("write them as one token"),
+        "error should hint at merging tokens: {msg}"
+    );
+}
+
+#[test]
 fn a_feature_matrix_cannot_be_emitted_into_a_gap() {
     let error = compile(&format!("{INVENTORY}\nr:\n    * => [vcd] / _ p\n"))
         .expect_err("a matrix has no segment to modify");

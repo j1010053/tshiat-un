@@ -1147,7 +1147,25 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                             }
                             let output = lower_seq_output(&env, &names, output, &r.name)?;
                             if input.0.len() != output.len() {
-                                return Err(unsupported("mismatched rewrite sequence lengths"));
+                                let has_empty =
+                                    input.0.iter().any(|t| matches!(t.kind, SeqTermKind::Empty));
+                                let hint = if has_empty && output.len() > input.0.len() {
+                                    format!(
+                                        "input has {} element(s) but output has {}; \
+                                         to insert multiple segments, write them as one \
+                                         token (e.g. `* => er`, not `* => e r`)",
+                                        input.0.len(),
+                                        output.len(),
+                                    )
+                                } else {
+                                    format!(
+                                        "input has {} element(s) but output has {} \
+                                         — both sides of `=>` must have equal length",
+                                        input.0.len(),
+                                        output.len(),
+                                    )
+                                };
+                                return Err(unsupported(&hint));
                             }
                             if rule_filter.is_some()
                                 && input
