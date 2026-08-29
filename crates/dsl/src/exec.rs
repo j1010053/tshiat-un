@@ -366,6 +366,27 @@ impl ScopeProjection {
             Action::SegDelete { idx } => Some(vec![RemappedAction::Concrete(Action::SegDelete {
                 idx: *self.anchor_map(Level::Segment)?.get(idx)? as usize,
             })]),
+            Action::SegInsert {
+                at,
+                sym,
+                feats,
+                affinity,
+            } => {
+                // Insertion points run 0..=len, so the past-the-end coordinate
+                // maps to just after the scope's last segment.
+                let map = self.anchor_map(Level::Segment)?;
+                let at = match map.get(at) {
+                    Some(&index) => index as usize,
+                    None if at == map.len() => map.last().map_or(0, |&last| last as usize + 1),
+                    None => return None,
+                };
+                Some(vec![RemappedAction::Concrete(Action::SegInsert {
+                    at,
+                    sym,
+                    feats,
+                    affinity,
+                })])
+            }
         }
     }
 }
@@ -624,8 +645,10 @@ fn statement_fragments(
         for action in local_actions {
             if let Some(global_actions) = projection.remap_action(p, action) {
                 for global in global_actions {
-                    let preserves_multiplicity =
-                        matches!(&global, RemappedAction::Concrete(Action::Insert { .. }));
+                    let preserves_multiplicity = matches!(
+                        &global,
+                        RemappedAction::Concrete(Action::Insert { .. } | Action::SegInsert { .. })
+                    );
                     if preserves_multiplicity || !remapped.contains(&global) {
                         remapped.push(global);
                     }
@@ -643,7 +666,9 @@ fn finish_fragments(w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
     for remapped_action in remapped {
         match remapped_action {
             RemappedAction::Concrete(action) => {
-                if matches!(&action, Action::Insert { .. }) || !actions.contains(&action) {
+                if matches!(&action, Action::Insert { .. } | Action::SegInsert { .. })
+                    || !actions.contains(&action)
+                {
                     actions.push(action);
                 }
             }
@@ -918,17 +943,8 @@ fn run_selected_leaves(
                 reparse_pending,
             });
         }
-        if iteration >= PROPAGATION_LIMIT {
-            return Err(EngineError::PropagationLimit {
-                rule: rule_name.to_owned(),
-                limit: PROPAGATION_LIMIT,
-            });
-        }
-        if seen.contains(&next) {
-            return Err(EngineError::PropagationCycle {
-                rule: rule_name.to_owned(),
-                steps: iteration,
-            });
+        if let Some(error) = propagation_guard(p, rule_name, iteration, &seen, &next) {
+            return Err(error);
         }
         seen.push(next.clone());
         word = next;
@@ -1057,17 +1073,8 @@ fn run_block_in_domains(
                         reparse_pending,
                     });
                 }
-                if iteration >= PROPAGATION_LIMIT {
-                    return Err(EngineError::PropagationLimit {
-                        rule: rule_name.to_owned(),
-                        limit: PROPAGATION_LIMIT,
-                    });
-                }
-                if seen.contains(&next) {
-                    return Err(EngineError::PropagationCycle {
-                        rule: rule_name.to_owned(),
-                        steps: iteration,
-                    });
+                if let Some(error) = propagation_guard(p, rule_name, iteration, &seen, &next) {
+                    return Err(error);
                 }
                 seen.push(next.clone());
                 word = next;
@@ -1097,13 +1104,22 @@ pub fn surface(p: &Program, w: &Word) -> Option<Result<String, EngineError>> {
 pub fn surface_phrase(p: &Program, w: &Word) -> Result<String, EngineError> {
     let tokens: Vec<String> = match surface(p, w) {
         Some(result) => result?.split(' ').map(str::to_owned).collect(),
-        None => w
-            .skeleton
-            .iter()
-            .map(|segment| p.env.syms.resolve(segment.sym).unwrap_or("?").to_owned())
-            .collect(),
+        None => plain_tokens(p, w),
     };
+    Ok(join_with_seams(w, &tokens))
+}
 
+/// One token per skeleton segment, no spell-out. `?` for a symbol the table
+/// cannot resolve, so this never fails.
+fn plain_tokens(p: &Program, w: &Word) -> Vec<String> {
+    w.skeleton
+        .iter()
+        .map(|segment| p.env.syms.resolve(segment.sym).unwrap_or("?").to_owned())
+        .collect()
+}
+
+/// Join per-segment tokens, restoring word spaces and explicit `+` stem seams.
+fn join_with_seams(w: &Word, tokens: &[String]) -> String {
     let mut words: Vec<_> = w
         .morph
         .iter()
@@ -1146,14 +1162,76 @@ pub fn surface_phrase(p: &Program, w: &Word) -> Result<String, EngineError> {
         }
         output.push_str(token);
     }
-    Ok(output)
+    output
+}
+
+/// How many versions of the word a divergence report carries.
+const DIVERGENCE_TRAIL: usize = 5;
+
+/// How wide one version may print before its middle is elided.
+const DIVERGENCE_WIDTH: usize = 40;
+
+/// The tail of a propagation's history, ending at the version that tripped the
+/// guard. Spell-out is deliberately skipped: a divergence report must not be
+/// able to fail on its way out.
+fn divergence_trail(p: &Program, seen: &[Word], next: &Word) -> Vec<String> {
+    let history: Vec<&Word> = seen.iter().chain(std::iter::once(next)).collect();
+    history[history.len().saturating_sub(DIVERGENCE_TRAIL)..]
+        .iter()
+        .map(|word| abbreviate(&join_with_seams(word, &plain_tokens(p, word)), word))
+        .collect()
+}
+
+/// One version of the word, elided in the middle once it stops being readable.
+/// A rule that diverges by growing reaches hundreds of segments per pass, and
+/// five of those unabridged is not a report anyone can read — past that width
+/// the segment count is the part that actually shows the growth.
+fn abbreviate(rendered: &str, word: &Word) -> String {
+    let chars: Vec<char> = rendered.chars().collect();
+    if chars.len() <= DIVERGENCE_WIDTH {
+        return rendered.to_owned();
+    }
+    let edge = DIVERGENCE_WIDTH / 2;
+    let head: String = chars[..edge].iter().collect();
+    let tail: String = chars[chars.len() - edge..].iter().collect();
+    format!("{head}…{tail} ({} segments)", word.skeleton.len())
+}
+
+/// Both propagation guards, in the order they must fire. `None` = keep going.
+///
+/// A cycle is caught exactly, by having seen the state before. Monotonic growth
+/// (`* => e / _ p`) never repeats a state, so only the iteration limit stops it.
+fn propagation_guard(
+    p: &Program,
+    rule: &str,
+    iteration: usize,
+    seen: &[Word],
+    next: &Word,
+) -> Option<EngineError> {
+    if iteration >= PROPAGATION_LIMIT {
+        return Some(EngineError::PropagationLimit {
+            rule: rule.to_owned(),
+            limit: PROPAGATION_LIMIT,
+            trail: divergence_trail(p, seen, next),
+        });
+    }
+    seen.contains(next).then(|| EngineError::PropagationCycle {
+        rule: rule.to_owned(),
+        steps: iteration,
+        trail: divergence_trail(p, seen, next),
+    })
 }
 
 /// 對 Word/phrase 跑整個規則序列；每個 named block 回傳一筆最終快照。
 pub fn run_program(p: &Program, input: Word) -> Result<Vec<StepRecord>, EngineError> {
     let mut w = input;
-    let mut records = Vec::with_capacity(p.rules.len());
-    for rule in &p.rules {
+    let all_rules = p
+        .deromanizer
+        .iter()
+        .chain(p.rules.iter())
+        .chain(p.romanizer.iter());
+    let mut records = Vec::with_capacity(p.deromanizer.len() + p.rules.len() + p.romanizer.len());
+    for rule in all_rules {
         let mut seen = vec![w.clone()];
         let mut iteration = 0usize;
         let mut matched = false;
@@ -1168,17 +1246,8 @@ pub fn run_program(p: &Program, input: Word) -> Result<Vec<StepRecord>, EngineEr
                 w = next;
                 break;
             }
-            if iteration >= PROPAGATION_LIMIT {
-                return Err(EngineError::PropagationLimit {
-                    rule: rule.name.clone(),
-                    limit: PROPAGATION_LIMIT,
-                });
-            }
-            if seen.contains(&next) {
-                return Err(EngineError::PropagationCycle {
-                    rule: rule.name.clone(),
-                    steps: iteration,
-                });
+            if let Some(error) = propagation_guard(p, &rule.name, iteration, &seen, &next) {
+                return Err(error);
             }
             seen.push(next.clone());
             w = next;

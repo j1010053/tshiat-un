@@ -6,14 +6,14 @@
 //! - **重建收攏**:同 tier 的 `Delete` 造成的序列空洞,於重建階段一次收攏;`Associate`/`Delink`
 //!   在收攏前以前狀態索引就地改邊,故三者索引一致(I10)。
 //! - **韻律穩定**:`Dominate`/`Release` 只擴縮既有節點 Span、不增刪節點,`AnchorRef` 索引不變(I10)。
-//!
-//! 跨層連鎖重編(音段增刪 → 上層 Span / 旋律 link 位移)不在此步,留步驟 5(I10)。
+//! - **跨層連鎖**:音段增刪(`SegDelete`/`SegInsert`)改變骨架長度,故最後才跑,
+//!   一次重編上層 Span、型態括號與旋律 link,並標記 stale(I13)。
 
 use crate::repr::melody::{Autoseg, Links};
 use crate::repr::prosody::{AnchorRef, Level, Span};
 use crate::repr::word::{Seg, Word};
 
-use super::action::Action;
+use super::action::{Action, InsertAffinity};
 use super::error::EngineError;
 
 /// 在凍結快照 `before` 上套用 `actions`,回傳新 `Word`。任一 Action 索引越界 → `EngineError`。
@@ -24,7 +24,8 @@ pub fn commit(before: &Word, actions: &[Action]) -> Result<Word, EngineError> {
     apply_segmental(&mut after, actions)?;
     apply_prosodic(&mut after, actions)?;
     apply_melodic(&mut after, actions)?;
-    apply_seg_deletes(&mut after, actions)?;
+    let seg_map = apply_seg_deletes(&mut after, actions)?;
+    apply_seg_inserts(&mut after, actions, seg_map.as_deref())?;
     Ok(after)
 }
 
@@ -98,7 +99,12 @@ fn origin_morphs_for_anchor(word: &Word, anchor: AnchorRef) -> smallvec::SmallVe
         .collect()
 }
 
-fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineError> {
+/// 回傳前狀態骨架索引 → 後狀態索引的映射(`None` = 該音段被刪);
+/// 無刪除時回 `None`,呼叫端視為恆等。
+fn apply_seg_deletes(
+    after: &mut Word,
+    actions: &[Action],
+) -> Result<Option<Vec<Option<u32>>>, EngineError> {
     let mut deleted: Vec<usize> = actions
         .iter()
         .filter_map(|a| match *a {
@@ -107,7 +113,7 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
         })
         .collect();
     if deleted.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     deleted.sort_unstable();
     deleted.dedup();
@@ -294,6 +300,159 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
     }
 
     // (e) stale 標記(D23):骨架已變動,韻律結構視為過期(重剖機制留步驟 6+)
+    after.stale.mark(Level::Mora);
+    after.stale.mark(Level::Syllable);
+    if !after.prosody.feet.is_empty() {
+        after.stale.mark(Level::Foot);
+    }
+    Ok(Some(seg_map))
+}
+
+/// SegInsert 連鎖(I13 的對稱面):骨架插入 → 型態括號吸收 → 韻律 Span 平移
+/// → 旋律 links 重映射 → stale 標記。
+///
+/// 歸屬政策(新音段落在哪些域裡):
+/// - **型態括號**(詞/詞幹/詞根)必須吸收,否則插入的音段會落在所有詞之外,
+///   後續 `#`/`##` 斷言與 stage 疆界都會錯。落在括號內部者自然被吸收;
+///   落在接縫處者由 [`InsertAffinity`] 決定歸左還是歸右——接縫恰有一個括號吸收,
+///   括號因此保持相鄰不重疊。同座標多筆插入以 Left 先於 Right 排列。
+/// - **韻律節點**(莫拉/音節/…)只吸收**內部**插入(Span 連續性使然);
+///   落在邊界的插入成為節外殘渣,交由 stale + lazy reparse 處理,與 SegDelete
+///   留下無核心殘渣的作法一致。
+fn apply_seg_inserts(
+    after: &mut Word,
+    actions: &[Action],
+    seg_map: Option<&[Option<u32>]>,
+) -> Result<(), EngineError> {
+    // 前狀態長度:同批 SegDelete 已跑過,故取映射長度;無刪除時骨架長度未變。
+    let before_len = seg_map.map_or(after.skeleton.len(), <[_]>::len);
+    let mut inserts: Vec<(usize, InsertAffinity, Seg)> = Vec::new();
+    for action in actions {
+        let Action::SegInsert {
+            at,
+            sym,
+            feats,
+            affinity,
+        } = *action
+        else {
+            continue;
+        };
+        if at > before_len {
+            return Err(EngineError::SegIndexOutOfRange {
+                idx: at,
+                len: before_len,
+            });
+        }
+        // 插入點以前狀態座標凍結(I1);同批刪除已重編,故換算成「左方存活數」。
+        let at = match seg_map {
+            None => at,
+            Some(map) => map[..at].iter().filter(|slot| slot.is_some()).count(),
+        };
+        inserts.push((at, affinity, Seg::new(sym, feats)));
+    }
+    if inserts.is_empty() {
+        return Ok(());
+    }
+    // 同座標:歸左者排在歸右者之前,括號才切得開(Action 序在同 affinity 內保留)。
+    inserts.sort_by_key(|&(at, affinity, _)| (at, affinity == InsertAffinity::Right));
+
+    let at_point = |x: u32| inserts.iter().filter(|&&(p, _, _)| p as u32 == x).count() as u32;
+    let right_at = |x: u32| {
+        inserts
+            .iter()
+            .filter(|&&(p, affinity, _)| p as u32 == x && affinity == InsertAffinity::Right)
+            .count() as u32
+    };
+    // 不晚於座標 x 的插入數:原音段 i 的新索引 = i + upto(i)。
+    let upto = |x: u32| inserts.iter().filter(|&&(p, _, _)| (p as u32) <= x).count() as u32;
+    let before = |x: u32| upto(x) - at_point(x);
+
+    // (a) 骨架插入。
+    let old = std::mem::take(&mut after.skeleton);
+    let old_len = old.len();
+    let mut skeleton = Vec::with_capacity(old_len + inserts.len());
+    for (index, seg) in old.into_iter().enumerate() {
+        skeleton.extend(
+            inserts
+                .iter()
+                .filter(|(at, _, _)| *at == index)
+                .map(|(_, _, seg)| *seg),
+        );
+        skeleton.push(seg);
+    }
+    skeleton.extend(
+        inserts
+            .iter()
+            .filter(|(at, _, _)| *at == old_len)
+            .map(|(_, _, seg)| *seg),
+    );
+    after.skeleton = skeleton;
+
+    // (b) 型態括號:內部插入自然吸收,接縫處依 affinity 分邊(見上方政策)。
+    let rebased: Vec<(u32, u32)> = after
+        .morph
+        .iter()
+        .map(|bracket| {
+            if bracket.lo == bracket.hi {
+                // 空括號無成員可保:整個停在該座標所有插入之後,維持與鄰居相接。
+                let at = bracket.lo + upto(bracket.lo);
+                return (at, at);
+            }
+            // 起點吸收該座標的「歸右」插入;終點吸收該座標的「歸左」插入
+            // (歸左者已排在歸右者之前,故 upto(hi) - right_at(hi) 即到此為止)。
+            let lo = bracket.lo + upto(bracket.lo) - right_at(bracket.lo);
+            let hi = bracket.hi + upto(bracket.hi) - right_at(bracket.hi);
+            (lo, hi)
+        })
+        .collect();
+    for (bracket, (lo, hi)) in after.morph.iter_mut().zip(rebased) {
+        bracket.lo = lo;
+        bracket.hi = hi;
+    }
+
+    // (c) 韻律 Span:保留原成員,只有內部插入被吸收。
+    let rebase = |span: &mut Span| {
+        if span.lo == span.hi {
+            // 空節點無成員可保:停在插入音段之前。
+            let at = span.lo + before(span.lo);
+            span.lo = at;
+            span.hi = at;
+        } else {
+            span.lo += upto(span.lo);
+            // 終點只跟到最後一個原成員之後:邊界上的插入不被吸收。
+            span.hi += upto(span.hi - 1);
+        }
+    };
+    for span in after.prosody.moras.iter_mut() {
+        rebase(span);
+    }
+    for span in after.prosody.syllables.iter_mut() {
+        rebase(span);
+    }
+    // 自定域(I14):M0 假設 skeleton 為下層,與莫拉/音節同處理。
+    for (_, spans) in after.prosody.extra.iter_mut() {
+        for span in spans.iter_mut() {
+            rebase(span);
+        }
+    }
+    // 音步/韻詞索引音節/音步,節點數不變 → 不需重編。
+
+    // (d) 旋律 links:只有錨在 segment 層的 tier 需平移;其餘層節點數不變。
+    for tier in after.melodies.iter_mut() {
+        if tier.anchor != Level::Segment {
+            continue;
+        }
+        for autoseg in tier.seq.iter_mut() {
+            for link in autoseg.links.iter_mut() {
+                *link = AnchorRef::new(link.level, link.index + upto(link.index));
+            }
+            if let Some(origin) = autoseg.origin {
+                autoseg.origin = Some(origin + upto(origin));
+            }
+        }
+    }
+
+    // (e) stale 標記(D23):骨架已變動,韻律結構視為過期。
     after.stale.mark(Level::Mora);
     after.stale.mark(Level::Syllable);
     if !after.prosody.feet.is_empty() {

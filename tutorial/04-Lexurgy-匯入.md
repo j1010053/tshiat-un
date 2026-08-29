@@ -16,6 +16,7 @@ tshiatun convert lexurgy --strict input.lsc > output.qy
 | Lexurgy | qy |
 | --- | --- |
 | `$`（詞界） | `#` |
+| `*`（空元素：刪除／插入） | `*` |
 | `$$`（環境中的跨詞接縫） | `##` |
 | `$Place`（feature variable） | `αPlace` |
 | `Then:` | `Then:`（前一 leaf commit 後再執行） |
@@ -29,8 +30,9 @@ tshiatun convert lexurgy --strict input.lsc > output.qy
 該次跨詞匹配。`$$?`／`$$*`／`$$+` 與跨行 environment 目前會明確 defer。
 
 線性／音段子集支援 `Feature`、`Symbol`、平面 `Class`、特徵矩陣、量詞、
-有序 alternatives、filter、propagate、`Then:`／`Else:` block、簡單附加符號，
-以及不會增加音段數的 literal replacement。同一平坦 block 只能使用一種
+有序 alternatives、filter、propagate、`Then:`／`Else:` block、簡單附加符號、
+不會增加音段數的 literal replacement，以及空元素的刪除與插入
+（`h => *`、`* => e / $ _ s`）。同一平坦 block 只能使用一種
 separator；混合 `Then:` 與 `Else:` 必須等待括號 group 支援。`Else:` 判斷的是
 match，不是輸出是否改變，所以 `a => a` 也會阻止後續 `Else:`。
 

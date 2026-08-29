@@ -1,0 +1,222 @@
+//! Romanizer/Deromanizer: input spelling ↔ IPA, bracketing regular rules.
+
+use tshiatun_dsl::{build_word, compile, run_program, Program};
+use tshiatun_core::repr::word::Word;
+
+const INVENTORY: &str = r#"
+Feature Type(*cons, vowel)
+Feature Breath(*unvcd, vcd)
+Symbol a [vowel]
+Symbol e [vowel]
+Symbol i [vowel]
+Symbol p [cons]
+Symbol b [cons vcd]
+Symbol t [cons]
+Symbol k [cons]
+Symbol s [cons]
+Symbol r [cons]
+Symbol x [cons]
+Class vowel {a, e, i}
+Class cons {p, b, t, k, s, r, x}
+"#;
+
+fn program(source: &str) -> Program {
+    compile(&format!("{INVENTORY}\n{source}\n")).expect("program should compile")
+}
+
+fn render(program: &Program, word: &Word) -> String {
+    word.skeleton
+        .iter()
+        .filter_map(|segment| program.env.syms.resolve(segment.sym))
+        .collect()
+}
+
+fn derive(source: &str, input: &str) -> String {
+    let p = program(source);
+    let word = build_word(&p, input).expect("word should build");
+    let steps = run_program(&p, word).expect("derivation should run");
+    let last = steps.last().map(|step| &step.word).expect("rules ran");
+    render(&p, last)
+}
+
+#[test]
+fn deromanizer_runs_before_regular_rules() {
+    let source = "\
+Deromanizer:
+    x => k
+voicing:
+    k => b / a _ a";
+    assert_eq!(derive(source, "axa"), "aba");
+}
+
+#[test]
+fn romanizer_runs_after_regular_rules() {
+    let source = "\
+voicing:
+    k => b / a _ a
+Romanizer:
+    b => x";
+    assert_eq!(derive(source, "aka"), "axa");
+}
+
+#[test]
+fn deromanizer_and_romanizer_bracket_regular_rules() {
+    let source = "\
+Deromanizer:
+    x => k
+voicing:
+    k => b / a _ a
+Romanizer:
+    b => p";
+    assert_eq!(derive(source, "axa"), "apa");
+}
+
+#[test]
+fn deromanizer_body_applies_simultaneously() {
+    let source = "\
+Deromanizer:
+    x => k
+    k => t
+keep:
+    a => a";
+    // If x=>k and k=>t were sequential, "axa" would become "ata".
+    // But they apply simultaneously: x→k and k→t are independent.
+    assert_eq!(derive(source, "axa"), "aka");
+    assert_eq!(derive(source, "aka"), "ata");
+}
+
+#[test]
+fn romanizer_body_applies_simultaneously() {
+    let source = "\
+keep:
+    a => a
+Romanizer:
+    k => x
+    x => s";
+    assert_eq!(derive(source, "aka"), "axa");
+    assert_eq!(derive(source, "axa"), "asa");
+}
+
+#[test]
+fn multiple_deromanizer_rules_are_not_allowed_but_multiple_stmts_are() {
+    let source = "\
+Deromanizer:
+    x => k
+    s => t
+keep:
+    a => a";
+    let p = program(source);
+    let word = build_word(&p, "axa").unwrap();
+    let steps = run_program(&p, word).unwrap();
+    let last = &steps.last().unwrap().word;
+    assert_eq!(render(&p, last), "aka");
+
+    let word2 = build_word(&p, "asa").unwrap();
+    let steps2 = run_program(&p, word2).unwrap();
+    assert_eq!(render(&p, &steps2.last().unwrap().word), "ata");
+}
+
+#[test]
+fn step_records_include_deromanizer_and_romanizer_names() {
+    let source = "\
+Deromanizer:
+    x => k
+voicing:
+    k => b / a _ a
+Romanizer:
+    b => p";
+    let p = program(source);
+    let word = build_word(&p, "axa").unwrap();
+    let steps = run_program(&p, word).unwrap();
+    let names: Vec<&str> = steps.iter().map(|s| s.rule.as_str()).collect();
+    assert_eq!(names, vec!["Deromanizer", "voicing", "Romanizer"]);
+}
+
+#[test]
+fn a_lexurgy_source_with_romanizer_converts_and_runs() {
+    use tshiatun_dsl::lexurgy::{convert_lsc, ConversionOptions};
+
+    let source = format!(
+        "{INVENTORY}\n\
+         Deromanizer:\n    x => k\n\
+         voicing:\n    k => b / a _ a\n\
+         Romanizer:\n    b => p\n"
+    );
+    let converted = convert_lsc(&source, ConversionOptions::strict()).expect("strict conversion");
+    assert!(converted.output.contains("Deromanizer:\n"));
+    assert!(converted.output.contains("Romanizer:\n"));
+
+    let p = compile(&converted.output).expect("converted source should compile");
+    let word = build_word(&p, "axa").unwrap();
+    let steps = run_program(&p, word).unwrap();
+    assert_eq!(render(&p, &steps.last().unwrap().word), "apa");
+}
+
+#[test]
+fn intermediate_romanizer_is_still_deferred() {
+    use tshiatun_dsl::lexurgy::{convert_lsc, ConversionOptions};
+
+    let source = format!(
+        "{INVENTORY}\nRomanizer-mid:\n    k => x\n"
+    );
+    let converted = convert_lsc(&source, ConversionOptions::default()).unwrap();
+    assert!(
+        converted.output.contains("lexurgy-deferred"),
+        "Romanizer-mid should be deferred: {:?}",
+        converted.output
+    );
+    assert_eq!(converted.diagnostics.len(), 1);
+}
+
+#[test]
+fn one_to_many_expansion_in_romanizer() {
+    let source = "\
+keep:
+    a => a
+Romanizer:
+    k => ts";
+    assert_eq!(derive(source, "aka"), "atsa");
+}
+
+#[test]
+fn one_to_many_in_deromanizer() {
+    let source = "\
+Deromanizer:
+    x => ts
+keep:
+    a => a";
+    assert_eq!(derive(source, "axa"), "atsa");
+}
+
+#[test]
+fn many_to_one_contraction_still_works() {
+    let source = "\
+Deromanizer:
+    ts => k
+keep:
+    a => a";
+    assert_eq!(derive(source, "atsa"), "aka");
+}
+
+#[test]
+fn one_to_many_with_regular_rule() {
+    let source = "\
+expand:
+    k => ts";
+    assert_eq!(derive(source, "aka"), "atsa");
+}
+
+#[test]
+fn named_rule_after_deromanizer_goes_to_main_section() {
+    let source = "\
+Deromanizer:
+    x => k
+first:
+    k => t / # _
+second:
+    t => s";
+    let p = program(source);
+    assert_eq!(p.deromanizer.len(), 1);
+    assert_eq!(p.rules.len(), 2);
+    assert_eq!(p.romanizer.len(), 0);
+}

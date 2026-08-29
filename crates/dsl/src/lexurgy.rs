@@ -210,6 +210,8 @@ pub fn convert_lsc(
     let mut generated_symbol_names = explicit_symbol_names.clone();
     let mut generated_declarations = Vec::new();
     let mut generated_declarations_emitted = false;
+    // Marks of `Diacritic` declarations that were deferred rather than expanded.
+    let mut deferred_marks: Vec<(String, DeferredKind)> = Vec::new();
     let mut output = String::with_capacity(source.len());
     let mut diagnostics = Vec::new();
     let mut rejected = Vec::new();
@@ -264,10 +266,23 @@ pub fn convert_lsc(
                 }
             }
         }
+        // Reaching here with a diacritic kind means the declaration was not
+        // expanded, so later statements spelling its mark cannot be converted
+        // faithfully either.
+        if matches!(
+            explicit_kind,
+            Some(DeferredKind::Diacritic | DeferredKind::Stress)
+        ) {
+            if let Some(mark) = diacritic_mark(source, statement_lines) {
+                let kind = explicit_kind.expect("checked above");
+                if !deferred_marks.iter().any(|(known, _)| *known == mark) {
+                    deferred_marks.push((mark, kind));
+                }
+            }
+        }
+
         let kind = explicit_kind
-            .or_else(|| {
-                statement_has_stress(source, statement_lines).then_some(DeferredKind::Stress)
-            })
+            .or_else(|| statement_uses_deferred_diacritic(source, statement_lines, &deferred_marks))
             .or_else(|| {
                 statement_has_unsupported_syntax(source, statement_lines)
                     .then_some(DeferredKind::UnsupportedSyntax)
@@ -618,11 +633,11 @@ fn classify_line(code: &str) -> LineKind {
         return LineKind::Blank;
     }
 
-    if starts_keyword(code, "Deromanizer")
-        || starts_keyword(code, "Romanizer")
-        || starts_hyphenated_keyword(code, "Romanizer")
-    {
+    if starts_hyphenated_keyword(code, "Romanizer") {
         return LineKind::BlockHeader(Some(DeferredKind::Romanization));
+    }
+    if starts_keyword(code, "Deromanizer") || starts_keyword(code, "Romanizer") {
+        return LineKind::BlockHeader(None);
     }
     if starts_keyword(code, "Syllables") {
         return LineKind::BlockHeader(Some(DeferredKind::Syllables));
@@ -674,27 +689,39 @@ fn starts_hyphenated_keyword(code: &str, keyword: &str) -> bool {
         && code[keyword.len()..].starts_with('-')
 }
 
-fn statement_has_stress(source: &str, lines: &[SourceLine]) -> bool {
-    for line in lines {
+/// The mark of a `Diacritic` declaration, however complex the rest of it is.
+/// `parse_simple_diacritic` only answers for the shapes it can expand; this
+/// answers for every diacritic, which is what deferral tracking needs.
+fn diacritic_mark(source: &str, lines: &[SourceLine]) -> Option<String> {
+    let code = lines.first()?.code(source);
+    let rest = code.strip_prefix("Diacritic")?.trim_start();
+    let head = rest.split('[').next().unwrap_or(rest);
+    let mark = head
+        .replace("(before)", "")
+        .replace("(first)", "")
+        .replace("(floating)", "")
+        .trim()
+        .to_owned();
+    (!mark.is_empty()).then_some(mark)
+}
+
+/// A statement that spells a mark whose `Diacritic` declaration was deferred.
+///
+/// The mark itself still converts, but as an *opaque* symbol: qy never learns
+/// the features the diacritic carried, so the statement would silently mean
+/// something weaker than it says. Deferring it keeps that visible.
+fn statement_uses_deferred_diacritic(
+    source: &str,
+    lines: &[SourceLine],
+    deferred: &[(String, DeferredKind)],
+) -> Option<DeferredKind> {
+    lines.iter().find_map(|line| {
         let code = line.code(source);
-        if code.contains(['ˈ', 'ˌ']) {
-            return true;
-        }
-        if code
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .any(|word| {
-                word.eq_ignore_ascii_case("stress")
-                    || word.eq_ignore_ascii_case("stressed")
-                    || word.eq_ignore_ascii_case("unstressed")
-                    || word.eq_ignore_ascii_case("str")
-                    || word.eq_ignore_ascii_case("unstr")
-            })
-        {
-            return true;
-        }
-    }
-    false
+        deferred
+            .iter()
+            .find(|(mark, _)| code.contains(mark.as_str()))
+            .map(|(_, kind)| *kind)
+    })
 }
 
 fn statement_has_unsupported_syntax(source: &str, lines: &[SourceLine]) -> bool {

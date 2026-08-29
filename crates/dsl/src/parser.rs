@@ -20,6 +20,8 @@ enum Line {
         inline: Option<Stmt>,
     },
     ScanHeader(ScanHead),
+    DeromanizeHeader,
+    RomanizeHeader,
     SpelloutHeader,
     SpelloutEntry(SpelloutEntry),
     BlockBoundary {
@@ -132,9 +134,25 @@ impl BlockFrame {
 
 /// Finalize the current rule's brace-block stack into its body. `stack` must be
 /// a single frame (all `{` closed); a deeper stack means an unclosed `{`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Deromanizer,
+    Main,
+    Romanizer,
+}
+
+fn section_rules(file: &mut FileAst, section: Section) -> &mut Vec<RuleAst> {
+    match section {
+        Section::Deromanizer => &mut file.deromanizer,
+        Section::Main => &mut file.rules,
+        Section::Romanizer => &mut file.romanizer,
+    }
+}
+
 fn finalize_block(
     file: &mut FileAst,
     stack: &mut Vec<BlockFrame>,
+    section: Section,
     lineno: usize,
 ) -> Result<(), ParseError> {
     if stack.is_empty() {
@@ -154,7 +172,7 @@ fn finalize_block(
             line: lineno,
             msg: msg.into(),
         })?;
-    if let Some(rule) = file.rules.last_mut() {
+    if let Some(rule) = section_rules(file, section).last_mut() {
         rule.body = block;
     }
     Ok(())
@@ -580,6 +598,14 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         .then(just(Tok::Colon))
         .to(Line::SpelloutHeader);
 
+    let deromanize_header = kw("Deromanizer")
+        .then(just(Tok::Colon))
+        .to(Line::DeromanizeHeader);
+
+    let romanize_header = kw("Romanizer")
+        .then(just(Tok::Colon))
+        .to(Line::RomanizeHeader);
+
     let block_boundary = choice((
         choice((kw("Then"), kw("then"))).to(BlockBoundary::Then),
         choice((kw("Else"), kw("else"))).to(BlockBoundary::Else),
@@ -613,6 +639,8 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
     choice((
         decl().map(Line::Decl),
         scan_head().map(Line::ScanHeader),
+        deromanize_header,
+        romanize_header,
         spellout_header,
         spellout_entry().map(Line::SpelloutEntry),
         block_boundary,
@@ -629,6 +657,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
     let mut file = FileAst::default();
     let p = line_parser();
     let mut stack: Vec<BlockFrame> = Vec::new();
+    let mut section = Section::Main;
     for (i, toks) in lines.iter().enumerate() {
         let lineno = i + 1; // 空行已濾除,此為邏輯行號
         let parsed = p.parse(toks.clone()).map_err(|errs| ParseError {
@@ -640,7 +669,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
         })?;
         match parsed {
             Line::Decl(d) => {
-                finalize_block(&mut file, &mut stack, lineno)?;
+                finalize_block(&mut file, &mut stack, section, lineno)?;
                 if !file.rules.is_empty() {
                     return Err(ParseError {
                         line: lineno,
@@ -655,8 +684,11 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 propagate,
                 inline,
             } => {
-                finalize_block(&mut file, &mut stack, lineno)?;
-                file.rules.push(RuleAst {
+                finalize_block(&mut file, &mut stack, section, lineno)?;
+                if section == Section::Deromanizer {
+                    section = Section::Main;
+                }
+                section_rules(&mut file, section).push(RuleAst {
                     name,
                     scan: None,
                     filter,
@@ -665,8 +697,32 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 });
                 stack = vec![BlockFrame::new(inline)];
             }
+            Line::DeromanizeHeader => {
+                finalize_block(&mut file, &mut stack, section, lineno)?;
+                section = Section::Deromanizer;
+                file.deromanizer.push(RuleAst {
+                    name: "Deromanizer".into(),
+                    scan: None,
+                    filter: None,
+                    propagate: false,
+                    body: RuleBlock::default(),
+                });
+                stack = vec![BlockFrame::new(None)];
+            }
+            Line::RomanizeHeader => {
+                finalize_block(&mut file, &mut stack, section, lineno)?;
+                section = Section::Romanizer;
+                file.romanizer.push(RuleAst {
+                    name: "Romanizer".into(),
+                    scan: None,
+                    filter: None,
+                    propagate: false,
+                    body: RuleBlock::default(),
+                });
+                stack = vec![BlockFrame::new(None)];
+            }
             Line::SpelloutHeader => {
-                finalize_block(&mut file, &mut stack, lineno)?;
+                finalize_block(&mut file, &mut stack, section, lineno)?;
                 file.spellout = Some(SpelloutAst::default());
             }
             Line::SpelloutEntry(e) => match file.spellout.as_mut() {
@@ -684,9 +740,9 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 },
             },
             Line::ScanHeader(head) => {
-                finalize_block(&mut file, &mut stack, lineno)?;
+                finalize_block(&mut file, &mut stack, section, lineno)?;
                 let name = format!("Scan({} along {})", head.tier, head.along);
-                file.rules.push(RuleAst {
+                section_rules(&mut file, section).push(RuleAst {
                     name,
                     scan: Some(head),
                     filter: None,
@@ -700,7 +756,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 inline,
                 open_group,
             } => {
-                if file.rules.last().is_some_and(|rule| rule.scan.is_some()) {
+                if section_rules(&mut file, section).last().is_some_and(|rule| rule.scan.is_some()) {
                     return Err(ParseError {
                         line: lineno,
                         msg: format!("{kind:?} is not valid inside a Scan block"),
@@ -763,7 +819,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 stack.last_mut().expect("parent frame").pending = Some(sub);
             }
             Line::Stmt(s) => {
-                if let Some(rule) = file.rules.last_mut() {
+                if let Some(rule) = section_rules(&mut file, section).last_mut() {
                     if rule.scan.is_some() {
                         rule.body.push_statement(s);
                     } else if let Some(frame) = stack.last_mut() {
@@ -786,8 +842,13 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
             }
         }
     }
-    finalize_block(&mut file, &mut stack, lines.len().max(1))?;
-    if let Some(rule) = file.rules.iter().find(|rule| !rule.body.is_well_formed()) {
+    finalize_block(&mut file, &mut stack, section, lines.len().max(1))?;
+    let all_rules = file
+        .deromanizer
+        .iter()
+        .chain(file.rules.iter())
+        .chain(file.romanizer.iter());
+    if let Some(rule) = all_rules.into_iter().find(|rule| !rule.body.is_well_formed()) {
         return Err(ParseError {
             line: lines.len().max(1),
             msg: format!("rule {:?} ends with an empty Then:/Else: block", rule.name),
