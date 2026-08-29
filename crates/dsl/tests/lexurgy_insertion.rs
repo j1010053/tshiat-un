@@ -312,6 +312,18 @@ fn check_link_shift_directly() {
     );
 }
 
+/// The mirror of `a_later_rule_still_sees_correct_boundaries_after_an_insertion`:
+/// there a rewrite follows an insertion, here an insertion follows a rewrite.
+/// Both orders exercise the same commit chaining from opposite sides.
+#[test]
+fn an_insertion_after_an_earlier_rewrite_keeps_both_results() {
+    // The shape of Mann → Männer: umlaut first, then the suffix.
+    assert_eq!(
+        change("uml:\n    a => e / t _ s\nsuf:\n    * => er / _ #", "tas"),
+        "teser"
+    );
+}
+
 #[test]
 fn spaced_multi_segment_insertion_is_rejected_with_helpful_hint() {
     let error = compile(&format!("{INVENTORY}\nsuf:\n    * => e r / _ #\n"))

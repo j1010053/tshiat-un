@@ -147,6 +147,10 @@ pub enum LowerError {
     UnknownMelodyValue(String),
     #[error("rule {rule:?}: {what} is not supported in M0 step 4")]
     Unsupported { rule: String, what: String },
+    /// 規則本身寫錯(而非功能未實作),故不套「尚未支援」的外層句。
+    /// 對齊 Lexurgy:長度不符丟 `InvalidTransformation`,不是 unsupported。
+    #[error("rule {rule:?}: {what}")]
+    InvalidRewrite { rule: String, what: String },
     #[error("feature space exhausted while declaring {0:?}")]
     FeatureSpace(String),
     #[error("invalid stage {0:?} (expected stem|word|phrase)")]
@@ -1149,7 +1153,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                             if input.0.len() != output.len() {
                                 let has_empty =
                                     input.0.iter().any(|t| matches!(t.kind, SeqTermKind::Empty));
-                                let hint = if has_empty && output.len() > input.0.len() {
+                                let what = if has_empty && output.len() > input.0.len() {
                                     format!(
                                         "input has {} element(s) but output has {}; \
                                          to insert multiple segments, write them as one \
@@ -1165,7 +1169,10 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                                         output.len(),
                                     )
                                 };
-                                return Err(unsupported(&hint));
+                                return Err(LowerError::InvalidRewrite {
+                                    rule: r.name.clone(),
+                                    what,
+                                });
                             }
                             if rule_filter.is_some()
                                 && input
