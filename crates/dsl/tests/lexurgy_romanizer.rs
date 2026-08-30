@@ -206,6 +206,58 @@ expand:
     assert_eq!(derive(source, "aka"), "atsa");
 }
 
+/// Each block's pipeline position is fixed, so a block written out of order
+/// would run somewhere other than where it reads. Rejecting is the only honest
+/// answer — silently re-filing it would change the derivation. Lexurgy ranks
+/// the same kinds and refuses the same regressions (`sc/Parser.kt` validateOrder).
+#[test]
+fn a_block_that_would_move_backwards_is_rejected() {
+    for (source, expected) in [
+        // A change rule after the final romanizer would otherwise be swept into
+        // the romanizer phase and run *after* it, inverting the two.
+        (
+            "Romanizer:\n    b => k\nlater:\n    k => t",
+            "change rules must come before the final romanizer",
+        ),
+        // A deromanizer after the change rules would be hoisted to run first.
+        (
+            "first:\n    x => k\nDeromanizer:\n    s => t",
+            "the deromanizer must come before change rules",
+        ),
+        // Declarations are only in scope if they precede every rule section.
+        (
+            "Deromanizer:\n    x => k\nSymbol zz [cons]",
+            "declarations must come before the deromanizer",
+        ),
+        (
+            "Romanizer:\n    b => k\nSymbol zz [cons]",
+            "declarations must come before the final romanizer",
+        ),
+        (
+            "first:\n    x => k\nSymbol zz [cons]",
+            "declarations must come before change rules",
+        ),
+    ] {
+        let error = compile(&format!("{INVENTORY}\n{source}\n"))
+            .expect_err("an out-of-order block should be rejected");
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?} for {source:?}, got: {error}"
+        );
+    }
+}
+
+/// The orders that do read the way they run stay legal.
+#[test]
+fn the_canonical_block_order_is_accepted() {
+    let program = program(
+        "Deromanizer:\n    x => k\nfirst:\n    k => t / a _\nsecond:\n    t => s\nRomanizer:\n    s => b",
+    );
+    assert_eq!(program.deromanizer.len(), 1);
+    assert_eq!(program.rules.len(), 2);
+    assert_eq!(program.romanizer.len(), 1);
+}
+
 #[test]
 fn named_rule_after_deromanizer_goes_to_main_section() {
     let source = "\

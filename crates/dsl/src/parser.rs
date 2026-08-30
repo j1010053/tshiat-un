@@ -141,6 +141,45 @@ enum Section {
     Romanizer,
 }
 
+/// Top-level statement kinds that must appear in a fixed order: declarations,
+/// then the deromanizer, then the change rules, then the final romanizer.
+///
+/// The order is not a style rule — each block's pipeline position is fixed, so
+/// a block written out of order would run somewhere other than where it reads.
+/// Rejecting is the only honest answer; silently re-filing it would change the
+/// derivation. Mirrors Lexurgy's `validateOrder` (`sc/Parser.kt`), which ranks
+/// the same kinds and refuses any statement that moves backwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Decl,
+    Deromanizer,
+    Rule,
+    Romanizer,
+}
+
+impl Rank {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Decl => "declarations",
+            Self::Deromanizer => "the deromanizer",
+            Self::Rule => "change rules",
+            Self::Romanizer => "the final romanizer",
+        }
+    }
+}
+
+/// Move to `next`, or report the statement that would move the file backwards.
+fn advance(rank: &mut Rank, next: Rank, lineno: usize) -> Result<(), ParseError> {
+    if next < *rank {
+        return Err(ParseError {
+            line: lineno,
+            msg: format!("{} must come before {}", next.label(), rank.label()),
+        });
+    }
+    *rank = next;
+    Ok(())
+}
+
 fn section_rules(file: &mut FileAst, section: Section) -> &mut Vec<RuleAst> {
     match section {
         Section::Deromanizer => &mut file.deromanizer,
@@ -658,6 +697,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
     let p = line_parser();
     let mut stack: Vec<BlockFrame> = Vec::new();
     let mut section = Section::Main;
+    let mut rank = Rank::Decl;
     for (i, toks) in lines.iter().enumerate() {
         let lineno = i + 1; // 空行已濾除,此為邏輯行號
         let parsed = p.parse(toks.clone()).map_err(|errs| ParseError {
@@ -670,10 +710,10 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
         match parsed {
             Line::Decl(d) => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
-                if !file.rules.is_empty() {
+                if rank > Rank::Decl {
                     return Err(ParseError {
                         line: lineno,
-                        msg: "declarations must precede rules".into(),
+                        msg: format!("declarations must come before {}", rank.label()),
                     });
                 }
                 file.decls.push(d);
@@ -685,6 +725,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 inline,
             } => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
+                advance(&mut rank, Rank::Rule, lineno)?;
                 if section == Section::Deromanizer {
                     section = Section::Main;
                 }
@@ -699,6 +740,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
             }
             Line::DeromanizeHeader => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
+                advance(&mut rank, Rank::Deromanizer, lineno)?;
                 section = Section::Deromanizer;
                 file.deromanizer.push(RuleAst {
                     name: "Deromanizer".into(),
@@ -711,6 +753,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
             }
             Line::RomanizeHeader => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
+                advance(&mut rank, Rank::Romanizer, lineno)?;
                 section = Section::Romanizer;
                 file.romanizer.push(RuleAst {
                     name: "Romanizer".into(),
@@ -741,6 +784,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
             },
             Line::ScanHeader(head) => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
+                advance(&mut rank, Rank::Rule, lineno)?;
                 let name = format!("Scan({} along {})", head.tier, head.along);
                 section_rules(&mut file, section).push(RuleAst {
                     name,
