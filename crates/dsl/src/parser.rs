@@ -180,6 +180,25 @@ fn advance(rank: &mut Rank, next: Rank, lineno: usize) -> Result<(), ParseError>
     Ok(())
 }
 
+/// Refuse a second `Deromanizer:`/`Romanizer:` block.
+///
+/// Both name a single fixed pipeline position, so two of them are not two
+/// stages — they are two claims on one slot, and nothing in the source says
+/// which wins. Lexurgy resolves this the same way, with `singleOrNullOrThrow`
+/// raising a duplicate-name error (`sc/Parser.kt`).
+fn only_one(existing: &[RuleAst], block: &str, lineno: usize) -> Result<(), ParseError> {
+    if existing.is_empty() {
+        return Ok(());
+    }
+    Err(ParseError {
+        line: lineno,
+        msg: format!(
+            "duplicate `{block}:` block; a file has at most one \
+             (put every {block} rule in the first block)"
+        ),
+    })
+}
+
 fn section_rules(file: &mut FileAst, section: Section) -> &mut Vec<RuleAst> {
     match section {
         Section::Deromanizer => &mut file.deromanizer,
@@ -740,6 +759,10 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
             }
             Line::DeromanizeHeader => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
+                // Duplicate before order: a second block is not fixed by moving
+                // it, so reporting the position first would only send the
+                // reader back for a second error.
+                only_one(&file.deromanizer, "Deromanizer", lineno)?;
                 advance(&mut rank, Rank::Deromanizer, lineno)?;
                 section = Section::Deromanizer;
                 file.deromanizer.push(RuleAst {
@@ -753,6 +776,7 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
             }
             Line::RomanizeHeader => {
                 finalize_block(&mut file, &mut stack, section, lineno)?;
+                only_one(&file.romanizer, "Romanizer", lineno)?;
                 advance(&mut rank, Rank::Romanizer, lineno)?;
                 section = Section::Romanizer;
                 file.romanizer.push(RuleAst {

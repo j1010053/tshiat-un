@@ -97,8 +97,11 @@ Romanizer:
     assert_eq!(derive(source, "axa"), "asa");
 }
 
+/// One block holds as many spelling correspondences as the language needs;
+/// what a file may not have is a *second* block (see
+/// `a_second_romanizer_or_deromanizer_block_is_rejected`).
 #[test]
-fn multiple_deromanizer_rules_are_not_allowed_but_multiple_stmts_are() {
+fn one_deromanizer_block_carries_many_correspondences() {
     let source = "\
 Deromanizer:
     x => k
@@ -243,6 +246,30 @@ fn a_block_that_would_move_backwards_is_rejected() {
         assert!(
             error.to_string().contains(expected),
             "expected {expected:?} for {source:?}, got: {error}"
+        );
+    }
+}
+
+/// Each names a single fixed pipeline position, so a second block is not a
+/// second stage — it is a second claim on one slot, with nothing in the source
+/// to say which wins. Lexurgy rejects the same shape (`singleOrNullOrThrow`).
+#[test]
+fn a_second_romanizer_or_deromanizer_block_is_rejected() {
+    for (source, block) in [
+        ("Deromanizer:\n    x => k\nDeromanizer:\n    s => t", "Deromanizer"),
+        ("Romanizer:\n    b => k\nRomanizer:\n    k => t", "Romanizer"),
+        // Still caught with change rules sitting between the two.
+        (
+            "Deromanizer:\n    x => k\nmid:\n    k => t\nDeromanizer:\n    s => b",
+            "Deromanizer",
+        ),
+    ] {
+        let error = compile(&format!("{INVENTORY}\n{source}\n"))
+            .expect_err("a duplicate block should be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("duplicate `{block}:` block")),
+            "expected a duplicate-{block} error for {source:?}, got: {error}"
         );
     }
 }
