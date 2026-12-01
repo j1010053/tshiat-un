@@ -117,7 +117,7 @@ fn converts_line_comments_without_touching_comment_contents() {
 fn defers_capture_multiword_escape_and_then_else_as_whole_rule_blocks() {
     let source = concat!(
         "capture-rule:\n",
-        "    a => $1\n",
+        "    a => $.1\n",
         "    Then:\n",
         "        b => c\n",
         "plain:\n",
@@ -136,7 +136,7 @@ fn defers_capture_multiword_escape_and_then_else_as_whole_rule_blocks() {
         .all(|diagnostic| diagnostic.kind == DeferredKind::UnsupportedSyntax));
     assert!(converted.output.contains("plain:\n    a => b\n"));
     assert!(!converted.output.contains("\n    Then:\n"));
-    assert!(!converted.output.contains("    a => $1\n"));
+    assert!(!converted.output.contains("    a => $.1\n"));
     assert!(!converted.output.contains("    a $$ b => c\n"));
 }
 

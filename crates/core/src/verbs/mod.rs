@@ -85,12 +85,33 @@ pub enum SeqTermKind {
     /// Edge of the complete phrase (`||`).
     PhraseBoundary,
     SylBoundary,
+    /// A capture reference (`%1`) on the matcher side: an exact copy of what the
+    /// capture holds. Unbound when reached, it binds tentatively and the
+    /// capture's definition must later match the same content.
+    Capture(CaptureRef),
+}
+
+/// A capture reference (`%1`, `%1<tone>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRef {
+    pub id: u16,
+    /// Melody tiers whose linked values must also be equal (matcher side).
+    pub tiers: Vec<SymId>,
+}
+
+/// A capture defined by `X%1` or `(…)%1`: it closes on the term that carries it
+/// and spans `terms` consecutive terms ending there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureSpan {
+    pub id: u16,
+    pub terms: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeqTerm {
     pub kind: SeqTermKind,
     pub repeat: SegRepeat,
+    pub captures: Vec<CaptureSpan>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,7 +129,7 @@ impl SeqTermKind {
             Self::StemBoundary => Some("+"),
             Self::PhraseBoundary => Some("||"),
             Self::SylBoundary => Some("."),
-            Self::Segment(_) | Self::Literal(_) | Self::Empty => None,
+            Self::Segment(_) | Self::Literal(_) | Self::Empty | Self::Capture(_) => None,
         }
     }
 }
@@ -148,6 +169,9 @@ pub enum SeqOut {
     /// 一個 Lexurgy literal emitter 解析出的多音段序列。
     Symbols(Vec<SymId>),
     Delete,
+    /// `%1` on the emitter side: a copy of the captured segments, read from the
+    /// frozen snapshot.
+    Capture(CaptureRef),
 }
 
 /// 一個已展開 alternatives 的序列改寫 expression。`order` 由 Vec 順序決定。
@@ -486,29 +510,138 @@ pub fn rewrite(
     Ok(actions)
 }
 
-#[derive(Debug, Clone, Default)]
-struct FeatureBindings(Vec<(FeatureVariable, FeatBits)>);
+/// What one capture holds during a match: skeleton indices in the frozen
+/// snapshot. A reference reached before the definition binds tentatively,
+/// remembering the tiers it compared, so the definition can be checked later.
+#[derive(Debug, Clone)]
+struct CaptureBinding {
+    indices: Vec<usize>,
+    defined: bool,
+    tiers: Vec<SymId>,
+}
 
-impl FeatureBindings {
+#[derive(Debug, Clone, Default)]
+struct MatchBindings {
+    features: Vec<(FeatureVariable, FeatBits)>,
+    captures: Vec<(u16, CaptureBinding)>,
+}
+
+impl MatchBindings {
     fn match_or_bind(&mut self, variable: FeatureVariable, value: FeatBits) -> bool {
-        if let Some((_, bound)) = self.0.iter().find(|(candidate, _)| *candidate == variable) {
+        if let Some((_, bound)) = self
+            .features
+            .iter()
+            .find(|(candidate, _)| *candidate == variable)
+        {
             *bound == value
         } else {
-            self.0.push((variable, value));
+            self.features.push((variable, value));
             true
         }
     }
 
     fn get(&self, variable: FeatureVariable) -> Option<FeatBits> {
-        self.0
+        self.features
             .iter()
             .find(|(candidate, _)| *candidate == variable)
             .map(|(_, value)| *value)
     }
+
+    fn capture(&self, id: u16) -> Option<&CaptureBinding> {
+        self.captures
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, binding)| binding)
+    }
+
+    /// Bind a capture's definition. If a reference already bound it, the
+    /// defined content must equal what that reference matched.
+    fn define(&mut self, w: &Word, id: u16, indices: Vec<usize>) -> bool {
+        match self
+            .captures
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == id)
+        {
+            Some((_, binding)) => {
+                if !same_content(w, &binding.indices, &indices, &binding.tiers) {
+                    return false;
+                }
+                binding.indices = indices;
+                binding.defined = true;
+                true
+            }
+            None => {
+                self.captures.push((
+                    id,
+                    CaptureBinding {
+                        indices,
+                        defined: true,
+                        tiers: Vec::new(),
+                    },
+                ));
+                true
+            }
+        }
+    }
+
+    fn bind_tentative(&mut self, reference: &CaptureRef, indices: Vec<usize>) {
+        self.captures.push((
+            reference.id,
+            CaptureBinding {
+                indices,
+                defined: false,
+                tiers: reference.tiers.clone(),
+            },
+        ));
+    }
+}
+
+/// Values on `tier` whose links cover segment `idx`, in tier order.
+fn tier_values(w: &Word, tier: SymId, idx: usize) -> smallvec::SmallVec<[ValId; 2]> {
+    let Some(tier) = w.tier(tier) else {
+        return smallvec::SmallVec::new();
+    };
+    tier.seq
+        .iter()
+        .filter(|autoseg| {
+            autoseg.links.iter().any(|&anchor| {
+                crate::lifecycle::commit::anchor_segment_span(w, anchor)
+                    .is_some_and(|(lo, hi)| lo as usize <= idx && idx < hi as usize)
+            })
+        })
+        .map(|autoseg| autoseg.val)
+        .collect()
+}
+
+/// Capture equality: same symbol and feature bundle at every position, plus
+/// equal linked values on each requested tier.
+fn same_content(w: &Word, a: &[usize], b: &[usize], tiers: &[SymId]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(&x, &y)| {
+            let (left, right) = (&w.skeleton[x], &w.skeleton[y]);
+            left.sym == right.sym
+                && left.feats == right.feats
+                && tiers
+                    .iter()
+                    .all(|&tier| tier_values(w, tier, x) == tier_values(w, tier, y))
+        })
+}
+
+/// Bind every capture that closes on `term` (forward matching). `covered(n)`
+/// returns the indices of the last `n` matched terms, in word order.
+fn close_captures(
+    w: &Word,
+    term: &SeqTerm,
+    covered: impl Fn(usize) -> Vec<usize>,
+    bindings: &mut MatchBindings,
+) -> bool {
+    term.captures
+        .iter()
+        .all(|span| bindings.define(w, span.id, covered(span.terms)))
 }
 
 impl SegPredicate {
-    fn matches_with_bindings(&self, w: &Word, idx: usize, bindings: &mut FeatureBindings) -> bool {
+    fn matches_with_bindings(&self, w: &Word, idx: usize, bindings: &mut MatchBindings) -> bool {
         let Some(seg) = w.skeleton.get(idx) else {
             return false;
         };
@@ -536,7 +669,7 @@ struct SeqMatch {
     /// Skeleton coordinate each term started at, parallel to `groups`. Only a
     /// zero-width term needs it: it is where an empty element would insert.
     points: Vec<usize>,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
 }
 
 /// Skeleton coordinate an empty element matched at axis position `pos` inserts
@@ -760,8 +893,67 @@ fn zero_width_matches(
         // An empty element sits between any two adjacent segments, so it holds at
         // every coordinate on the axis (including both outer edges).
         SeqTermKind::Empty => true,
-        SeqTermKind::Segment(_) | SeqTermKind::Literal(_) => false,
+        SeqTermKind::Segment(_) | SeqTermKind::Literal(_) | SeqTermKind::Capture(_) => false,
     }
+}
+
+/// Every way a capture reference can match next to axis position `pos`.
+/// Forward options consume `axis[pos..end]`; backward ones `axis[start..pos]`.
+/// A bound capture has one candidate length; an unbound one tries every
+/// length, longest first, and binds tentatively.
+fn capture_options(
+    w: &Word,
+    axis: &[usize],
+    reference: &CaptureRef,
+    pos: usize,
+    bindings: &MatchBindings,
+    forward: bool,
+) -> Vec<(usize, Vec<usize>, MatchBindings)> {
+    let span = |len: usize| -> Option<(usize, &[usize])> {
+        if forward {
+            let end = pos.checked_add(len)?;
+            Some((end, axis.get(pos..end)?))
+        } else {
+            let start = pos.checked_sub(len)?;
+            Some((start, axis.get(start..pos)?))
+        }
+    };
+    if let Some(binding) = bindings.capture(reference.id) {
+        let Some((next, indices)) = span(binding.indices.len()) else {
+            return Vec::new();
+        };
+        if !same_content(w, &binding.indices, indices, &reference.tiers) {
+            return Vec::new();
+        }
+        let mut next_bindings = bindings.clone();
+        if let Some((_, existing)) = next_bindings
+            .captures
+            .iter_mut()
+            .find(|(id, _)| *id == reference.id)
+        {
+            // Later definitions must also satisfy this reference's tiers.
+            for &tier in &reference.tiers {
+                if !existing.tiers.contains(&tier) {
+                    existing.tiers.push(tier);
+                }
+            }
+        }
+        return vec![(next, indices.to_vec(), next_bindings)];
+    }
+    let room = if forward {
+        axis.len().saturating_sub(pos)
+    } else {
+        pos
+    };
+    (0..=room)
+        .rev()
+        .filter_map(|len| {
+            let (next, indices) = span(len)?;
+            let mut next_bindings = bindings.clone();
+            next_bindings.bind_tentative(reference, indices.to_vec());
+            Some((next, indices.to_vec(), next_bindings))
+        })
+        .collect()
 }
 
 fn match_term_once(
@@ -770,9 +962,9 @@ fn match_term_once(
     axis: &[usize],
     term: &SeqTerm,
     pos: usize,
-    bindings: &FeatureBindings,
+    bindings: &MatchBindings,
     side: EdgeSide,
-) -> Option<(usize, FeatureBindings, Vec<usize>)> {
+) -> Option<(usize, MatchBindings, Vec<usize>)> {
     match &term.kind {
         SeqTermKind::Empty
         | SeqTermKind::Boundary
@@ -796,6 +988,9 @@ fn match_term_once(
                 .all(|(&idx, &symbol)| w.skeleton[idx].sym == symbol)
                 .then(|| (end, bindings.clone(), indices.to_vec()))
         }
+        // Capture references can match several lengths; the collectors handle
+        // them through `capture_options`.
+        SeqTermKind::Capture(_) => None,
     }
 }
 
@@ -819,7 +1014,7 @@ fn collect_pattern_terms(
     pattern: &SeqPattern,
     term_idx: usize,
     pos: usize,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
     groups: Vec<Vec<usize>>,
     points: Vec<usize>,
     cursor: MatchCursor,
@@ -839,54 +1034,74 @@ fn collect_pattern_terms(
     }
     let term = &pattern.0[term_idx];
     let point = insertion_coordinate(scope, axis, pos);
-    let remaining = axis.len().saturating_sub(pos);
-    let capacity = match &term.kind {
-        SeqTermKind::Segment(_) => remaining,
-        SeqTermKind::Literal(symbols) if !symbols.is_empty() => remaining / symbols.len(),
-        SeqTermKind::Literal(_) => 0,
-        _ => 1,
-    };
-    let configured_max = term.repeat.max.unwrap_or(capacity);
-    let max = configured_max.min(capacity);
-    if max < term.repeat.min {
-        return Ok(());
+    let mut outcomes = Vec::new();
+    if let SeqTermKind::Capture(reference) = &term.kind {
+        // The lowering keeps repeaters off capture references.
+        for (next, indices, next_bindings) in
+            capture_options(w, axis, reference, pos, &bindings, true)
+        {
+            let mut next_cursor = cursor.clone();
+            if next_cursor.consume_forward(w, &indices) {
+                outcomes.push((next, next_bindings, next_cursor, indices));
+            }
+        }
+    } else {
+        let remaining = axis.len().saturating_sub(pos);
+        let capacity = match &term.kind {
+            SeqTermKind::Segment(_) => remaining,
+            SeqTermKind::Literal(symbols) if !symbols.is_empty() => remaining / symbols.len(),
+            SeqTermKind::Literal(_) => 0,
+            _ => 1,
+        };
+        let configured_max = term.repeat.max.unwrap_or(capacity);
+        let max = configured_max.min(capacity);
+        if max < term.repeat.min {
+            return Ok(());
+        }
+
+        // Lexurgy 的 repeater 是 greedy，但其餘序列失敗時必須回溯。
+        for count in (term.repeat.min..=max).rev() {
+            let mut at = pos;
+            let mut next_bindings = bindings.clone();
+            let mut next_cursor = cursor.clone();
+            let mut matched = Vec::new();
+            let mut ok = true;
+            for _ in 0..count {
+                let Some((next, b, indices)) =
+                    match_term_once(w, scope, axis, term, at, &next_bindings, side)
+                else {
+                    ok = false;
+                    break;
+                };
+                // 零寬 term 不可被重複，避免無限匹配。
+                if next == at && count > 1 {
+                    ok = false;
+                    break;
+                }
+                if matches!(&term.kind, SeqTermKind::InterWordBoundary) {
+                    next_cursor.authorize_inter_word(w, scope, axis, at);
+                }
+                if !next_cursor.consume_forward(w, &indices) {
+                    ok = false;
+                    break;
+                }
+                at = next;
+                next_bindings = b;
+                matched.extend(indices);
+            }
+            if ok {
+                outcomes.push((at, next_bindings, next_cursor, matched));
+            }
+        }
     }
 
-    // Lexurgy 的 repeater 是 greedy，但其餘序列失敗時必須回溯。
-    for count in (term.repeat.min..=max).rev() {
-        let mut at = pos;
-        let mut next_bindings = bindings.clone();
-        let mut next_cursor = cursor.clone();
-        let mut matched = Vec::new();
-        let mut ok = true;
-        for _ in 0..count {
-            let Some((next, b, indices)) =
-                match_term_once(w, scope, axis, term, at, &next_bindings, side)
-            else {
-                ok = false;
-                break;
-            };
-            // 零寬 term 不可被重複，避免無限匹配。
-            if next == at && count > 1 {
-                ok = false;
-                break;
-            }
-            if matches!(&term.kind, SeqTermKind::InterWordBoundary) {
-                next_cursor.authorize_inter_word(w, scope, axis, at);
-            }
-            if !next_cursor.consume_forward(w, &indices) {
-                ok = false;
-                break;
-            }
-            at = next;
-            next_bindings = b;
-            matched.extend(indices);
-        }
-        if !ok {
-            continue;
-        }
+    for (at, mut next_bindings, next_cursor, matched) in outcomes {
         let mut next_groups = groups.clone();
         next_groups.push(matched);
+        let covered = |terms: usize| next_groups[next_groups.len() - terms..].concat();
+        if !close_captures(w, term, covered, &mut next_bindings) {
+            continue;
+        }
         let mut next_points = points.clone();
         next_points.push(point);
         collect_pattern_terms(
@@ -914,7 +1129,7 @@ fn match_pattern(
     axis: &[usize],
     pattern: &SeqPattern,
     start: usize,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
     neighboring_segment: Option<usize>,
     side: EdgeSide,
 ) -> Result<Vec<SeqMatch>, EngineError> {
@@ -944,9 +1159,9 @@ fn match_term_once_backward(
     axis: &[usize],
     term: &SeqTerm,
     pos: usize,
-    bindings: &FeatureBindings,
+    bindings: &MatchBindings,
     side: EdgeSide,
-) -> Option<(usize, FeatureBindings, Vec<usize>)> {
+) -> Option<(usize, MatchBindings, Vec<usize>)> {
     match &term.kind {
         SeqTermKind::Empty
         | SeqTermKind::Boundary
@@ -971,6 +1186,8 @@ fn match_term_once_backward(
                 .all(|(&idx, &symbol)| w.skeleton[idx].sym == symbol)
                 .then(|| (start, bindings.clone(), indices.to_vec()))
         }
+        // Handled by `collect_pattern_terms_backward` through `capture_options`.
+        SeqTermKind::Capture(_) => None,
     }
 }
 
@@ -981,71 +1198,112 @@ fn collect_pattern_terms_backward(
     pattern: &SeqPattern,
     term_count: usize,
     pos: usize,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
+    groups: Vec<Vec<usize>>,
     cursor: MatchCursor,
     side: EdgeSide,
     states: &mut usize,
-    results: &mut Vec<FeatureBindings>,
+    results: &mut Vec<MatchBindings>,
 ) -> Result<(), EngineError> {
     charge_match_state(states)?;
     if term_count == 0 {
         results.push(bindings);
         return Ok(());
     }
-    let term = &pattern.0[term_count - 1];
-    let capacity = match &term.kind {
-        SeqTermKind::Segment(_) => pos,
-        SeqTermKind::Literal(symbols) if !symbols.is_empty() => pos / symbols.len(),
-        SeqTermKind::Literal(_) => 0,
-        _ => 1,
-    };
-    let configured_max = term.repeat.max.unwrap_or(capacity);
-    let max = configured_max.min(capacity);
-    if max < term.repeat.min {
-        return Ok(());
+    let term_idx = term_count - 1;
+    let term = &pattern.0[term_idx];
+    let mut outcomes = Vec::new();
+    if let SeqTermKind::Capture(reference) = &term.kind {
+        for (next, indices, next_bindings) in
+            capture_options(w, axis, reference, pos, &bindings, false)
+        {
+            let mut next_cursor = cursor.clone();
+            if next_cursor.consume_backward(w, &indices) {
+                outcomes.push((next, next_bindings, next_cursor, indices));
+            }
+        }
+    } else {
+        let capacity = match &term.kind {
+            SeqTermKind::Segment(_) => pos,
+            SeqTermKind::Literal(symbols) if !symbols.is_empty() => pos / symbols.len(),
+            SeqTermKind::Literal(_) => 0,
+            _ => 1,
+        };
+        let configured_max = term.repeat.max.unwrap_or(capacity);
+        let max = configured_max.min(capacity);
+        if max < term.repeat.min {
+            return Ok(());
+        }
+
+        for count in (term.repeat.min..=max).rev() {
+            let mut at = pos;
+            let mut next_bindings = bindings.clone();
+            let mut next_cursor = cursor.clone();
+            let mut matched: Vec<usize> = Vec::new();
+            let mut ok = true;
+            for _ in 0..count {
+                let Some((next, updated, indices)) =
+                    match_term_once_backward(w, scope, axis, term, at, &next_bindings, side)
+                else {
+                    ok = false;
+                    break;
+                };
+                if next == at && count > 1 {
+                    ok = false;
+                    break;
+                }
+                if matches!(&term.kind, SeqTermKind::InterWordBoundary) {
+                    next_cursor.authorize_inter_word(w, scope, axis, at);
+                }
+                if !next_cursor.consume_backward(w, &indices) {
+                    ok = false;
+                    break;
+                }
+                at = next;
+                next_bindings = updated;
+                // Matching runs right to left; keep the indices in word order.
+                matched.splice(0..0, indices);
+            }
+            if ok {
+                outcomes.push((at, next_bindings, next_cursor, matched));
+            }
+        }
     }
 
-    for count in (term.repeat.min..=max).rev() {
-        let mut at = pos;
-        let mut next_bindings = bindings.clone();
-        let mut next_cursor = cursor.clone();
+    for (at, mut next_bindings, next_cursor, matched) in outcomes {
+        // `groups` holds the already-matched terms to the right, nearest first.
+        let mut next_groups = groups.clone();
+        next_groups.insert(0, matched);
+        // A capture closes on its last term but covers terms to its left, so it
+        // is bound once its first term has been matched.
         let mut ok = true;
-        for _ in 0..count {
-            let Some((next, updated, indices)) =
-                match_term_once_backward(w, scope, axis, term, at, &next_bindings, side)
-            else {
-                ok = false;
-                break;
-            };
-            if next == at && count > 1 {
-                ok = false;
-                break;
+        for (offset, closing) in pattern.0[term_idx..].iter().enumerate() {
+            for span in &closing.captures {
+                if span.terms == offset + 1 {
+                    let indices = next_groups[..=offset].concat();
+                    if !next_bindings.define(w, span.id, indices) {
+                        ok = false;
+                    }
+                }
             }
-            if matches!(&term.kind, SeqTermKind::InterWordBoundary) {
-                next_cursor.authorize_inter_word(w, scope, axis, at);
-            }
-            if !next_cursor.consume_backward(w, &indices) {
-                ok = false;
-                break;
-            }
-            at = next;
-            next_bindings = updated;
         }
-        if ok {
-            collect_pattern_terms_backward(
-                w,
-                scope,
-                axis,
-                pattern,
-                term_count - 1,
-                at,
-                next_bindings,
-                next_cursor,
-                side,
-                states,
-                results,
-            )?;
+        if !ok {
+            continue;
         }
+        collect_pattern_terms_backward(
+            w,
+            scope,
+            axis,
+            pattern,
+            term_idx,
+            at,
+            next_bindings,
+            next_groups,
+            next_cursor,
+            side,
+            states,
+            results,
+        )?;
     }
     Ok(())
 }
@@ -1056,10 +1314,10 @@ fn match_pattern_ending(
     axis: &[usize],
     pattern: &SeqPattern,
     end: usize,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
     neighboring_segment: Option<usize>,
     side: EdgeSide,
-) -> Result<Vec<FeatureBindings>, EngineError> {
+) -> Result<Vec<MatchBindings>, EngineError> {
     let mut states = 0;
     let mut results = Vec::new();
     collect_pattern_terms_backward(
@@ -1070,6 +1328,7 @@ fn match_pattern_ending(
         pattern.0.len(),
         end,
         bindings,
+        Vec::new(),
         MatchCursor::next_to(neighboring_segment),
         side,
         &mut states,
@@ -1112,10 +1371,10 @@ fn env_branch_matches(
     branch: &SeqEnvBranch,
     start: usize,
     end: usize,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
     first_target: Option<usize>,
     last_target: Option<usize>,
-) -> Result<Option<FeatureBindings>, EngineError> {
+) -> Result<Option<MatchBindings>, EngineError> {
     let pre_bindings = match &branch.pre {
         None => vec![bindings],
         Some(pre) => match_pattern_ending(
@@ -1161,10 +1420,10 @@ fn environment_matches(
     env: &SeqEnv,
     start: usize,
     end: usize,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
     first_target: Option<usize>,
     last_target: Option<usize>,
-) -> Result<Option<(FeatureBindings, InsertAffinity)>, EngineError> {
+) -> Result<Option<(MatchBindings, InsertAffinity)>, EngineError> {
     let positive = if env.positive.is_empty() {
         Some((bindings, InsertAffinity::Left))
     } else {
@@ -1216,7 +1475,7 @@ struct RewriteCandidate<'a> {
     affinity: InsertAffinity,
     groups: Vec<Vec<usize>>,
     points: Vec<usize>,
-    bindings: FeatureBindings,
+    bindings: MatchBindings,
     output: &'a [SeqOut],
     claimed: Vec<usize>,
     /// Skeleton coordinates this candidate inserts at; claimed independently of
@@ -1224,16 +1483,77 @@ struct RewriteCandidate<'a> {
     claimed_points: Vec<usize>,
 }
 
+/// Segments a captured copy emits: symbol and feature bundle from the frozen
+/// snapshot, so simultaneous swaps such as `%2 %1` read the original word.
+fn captured_segments(
+    w: &Word,
+    bindings: &MatchBindings,
+    reference: &CaptureRef,
+) -> Result<Vec<(SymId, FeatBits)>, EngineError> {
+    if !reference.tiers.is_empty() {
+        return Err(EngineError::CaptureTierCopyUnsupported { id: reference.id });
+    }
+    let binding = bindings
+        .capture(reference.id)
+        .ok_or(EngineError::UnboundCapture { id: reference.id })?;
+    Ok(binding
+        .indices
+        .iter()
+        .map(|&idx| (w.skeleton[idx].sym, w.skeleton[idx].feats))
+        .collect())
+}
+
 /// Segments an empty element emits, in order, at one insertion point.
-fn insertion_symbols(out: &SeqOut) -> Result<&[SymId], EngineError> {
+fn insertion_segments(
+    w: &Word,
+    inv: &Inventory,
+    bindings: &MatchBindings,
+    out: &SeqOut,
+) -> Result<Vec<(SymId, FeatBits)>, EngineError> {
+    let with_feats = |sym: SymId| (sym, inv.feats_of(sym).unwrap_or_default());
     match out {
-        SeqOut::Symbol(sym) => Ok(std::slice::from_ref(sym)),
-        SeqOut::Symbols(symbols) => Ok(symbols),
+        SeqOut::Symbol(sym) => Ok(vec![with_feats(*sym)]),
+        SeqOut::Symbols(symbols) => Ok(symbols.iter().copied().map(with_feats).collect()),
+        SeqOut::Capture(reference) => captured_segments(w, bindings, reference),
         // `* => *` matches a gap and emits nothing: a deliberate no-op.
-        SeqOut::Delete => Ok(&[]),
+        SeqOut::Delete => Ok(Vec::new()),
         // Feature substitution needs a segment to modify; the lowering rejects
         // this pairing, so reaching here means the IR was built by hand.
         SeqOut::Subs(_) => Err(EngineError::EmptyElementSubstitution),
+    }
+}
+
+/// Replace a matched group by `segments`: rewrite in place, then insert any
+/// surplus after the group or delete the leftover matched segments.
+fn replace_group(
+    group: &[usize],
+    segments: &[(SymId, FeatBits)],
+    affinity: InsertAffinity,
+    actions: &mut Vec<Action>,
+) {
+    let Some(&last) = group.last() else {
+        // Conditional output paired with a zero-occurrence optional target.
+        return;
+    };
+    for (&idx, &(sym, feats)) in group.iter().zip(segments) {
+        actions.push(Action::SegRewrite { idx, sym, feats });
+    }
+    if segments.len() > group.len() {
+        for &(sym, feats) in &segments[group.len()..] {
+            actions.push(Action::SegInsert {
+                at: last + 1,
+                sym,
+                feats,
+                affinity,
+            });
+        }
+    } else {
+        actions.extend(
+            group[segments.len()..]
+                .iter()
+                .copied()
+                .map(|idx| Action::SegDelete { idx }),
+        );
     }
 }
 
@@ -1249,8 +1569,7 @@ fn candidate_actions(
             Some(SeqTermKind::Empty)
         ) {
             let at = candidate.points[index];
-            for &sym in insertion_symbols(out)? {
-                let feats = inv.feats_of(sym).unwrap_or_default();
+            for (sym, feats) in insertion_segments(w, inv, &candidate.bindings, out)? {
                 actions.push(Action::SegInsert {
                     at,
                     sym,
@@ -1277,32 +1596,18 @@ fn candidate_actions(
                 }
             }
             SeqOut::Symbols(symbols) => {
+                let segments: Vec<_> = symbols
+                    .iter()
+                    .map(|&sym| (sym, inv.feats_of(sym).unwrap_or_default()))
+                    .collect();
+                replace_group(group, &segments, candidate.affinity, &mut actions);
+            }
+            SeqOut::Capture(reference) => {
                 if group.is_empty() {
                     continue;
                 }
-                for (&idx, &sym) in group.iter().zip(symbols) {
-                    let feats = inv.feats_of(sym).unwrap_or_default();
-                    actions.push(Action::SegRewrite { idx, sym, feats });
-                }
-                if symbols.len() > group.len() {
-                    let insert_at = *group.last().expect("group is non-empty") + 1;
-                    for &sym in &symbols[group.len()..] {
-                        let feats = inv.feats_of(sym).unwrap_or_default();
-                        actions.push(Action::SegInsert {
-                            at: insert_at,
-                            sym,
-                            feats,
-                            affinity: candidate.affinity,
-                        });
-                    }
-                } else {
-                    actions.extend(
-                        group[symbols.len()..]
-                            .iter()
-                            .copied()
-                            .map(|idx| Action::SegDelete { idx }),
-                    );
-                }
+                let segments = captured_segments(w, &candidate.bindings, reference)?;
+                replace_group(group, &segments, candidate.affinity, &mut actions);
             }
             SeqOut::Subs(fields) => {
                 for &idx in group {
@@ -1359,7 +1664,7 @@ pub fn rewrite_sequence_scoped(
     let filtered_axis: Vec<usize> = (0..w.skeleton.len())
         .filter(|&idx| {
             filter.is_none_or(|predicate| {
-                predicate.matches_with_bindings(w, idx, &mut FeatureBindings::default())
+                predicate.matches_with_bindings(w, idx, &mut MatchBindings::default())
             })
         })
         .collect();
@@ -1383,7 +1688,7 @@ pub fn rewrite_sequence_scoped(
                         &axis,
                         &clause.input,
                         start,
-                        FeatureBindings::default(),
+                        MatchBindings::default(),
                         None,
                         EdgeSide::Any,
                     )?;

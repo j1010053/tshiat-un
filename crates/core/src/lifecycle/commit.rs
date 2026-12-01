@@ -55,7 +55,7 @@ fn lower_span_to_segments(word: &Word, lower: Level, span: Span) -> Option<(u32,
     result
 }
 
-fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
+pub(crate) fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
     match anchor.level {
         Level::Segment => ((anchor.index as usize) < word.skeleton.len())
             .then_some((anchor.index, anchor.index + 1)),

@@ -757,8 +757,10 @@ fn statement_has_unsupported_syntax(source: &str, lines: &[SourceLine]) -> bool 
         {
             return true;
         }
-        if is_rule_block && (code.contains('(') || code.contains(')')) {
+        if is_rule_block && (code.contains('(') || code.contains(')')) && !only_capture_groups(code)
+        {
             // Groups and numerical repeater ranges need the full LSC matcher AST.
+            // A flat group closed by a capture, `( … )$1`, maps to qy `( … )%1`.
             return true;
         }
         if matches!(line.kind, LineKind::BlockHeader(_)) {
@@ -790,6 +792,28 @@ fn statement_has_unsupported_syntax(source: &str, lines: &[SourceLine]) -> bool 
     false
 }
 
+/// Whether every parenthesis in `code` belongs to a flat capture group: no
+/// nesting, and each `)` immediately followed by `$` and a digit.
+fn only_capture_groups(code: &str) -> bool {
+    let mut open = false;
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '(' if open => return false,
+            '(' => open = true,
+            ')' if !open => return false,
+            ')' => {
+                open = false;
+                if chars.next() != Some('$') || !chars.peek().is_some_and(char::is_ascii_digit) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !open
+}
+
 fn has_unsupported_dollar(code: &str) -> bool {
     let mut matrix_depth = 0usize;
     let mut chars = code.char_indices().peekable();
@@ -806,9 +830,11 @@ fn has_unsupported_dollar(code: &str) -> bool {
                         .next()
                         .is_some_and(|next| matches!(next, '?' | '*' | '+'))
                 });
+                // `$1` captures convert to qy `%1`; `$.1` also copies syllable
+                // structure, which stays deferred.
                 if (rest.starts_with('$')
                     && (repeated_between_words || !code[..offset].contains('/')))
-                    || next.is_some_and(|next| next.is_ascii_digit() || next == '.')
+                    || next == Some('.')
                     || (matrix_depth == 0 && next.is_some_and(char::is_alphabetic))
                 {
                     return true;
@@ -900,6 +926,14 @@ fn transform_fragment(fragment: &str, output: &mut String, matrix_depth: &mut us
                 output.push(ch);
                 offset += width;
             }
+            // `~$1` ignores floating diacritics, which qy keeps on melody tiers;
+            // plain `%1` already copies segments only (qy reserves `~` for links).
+            '~' if fragment[offset + width..]
+                .strip_prefix('$')
+                .is_some_and(|rest| rest.starts_with(|next: char| next.is_ascii_digit())) =>
+            {
+                offset += width;
+            }
             '$' => {
                 let rest = &fragment[offset + width..];
                 if rest.starts_with('$') {
@@ -911,8 +945,11 @@ fn transform_fragment(fragment: &str, output: &mut String, matrix_depth: &mut us
                     let next = rest.chars().next();
                     if *matrix_depth > 0 && next.is_some_and(char::is_alphabetic) {
                         output.push('α');
-                    } else if next.is_some_and(|next| next.is_ascii_digit() || next == '.') {
-                        // Capture references have their own semantics and are kept.
+                    } else if next.is_some_and(|next| next.is_ascii_digit()) {
+                        // Lexurgy `$1` is qy `%1` (qy keeps `$` free; see tutorial 04).
+                        output.push('%');
+                    } else if next == Some('.') {
+                        // `$.1` is deferred before conversion reaches here.
                         output.push('$');
                     } else {
                         output.push('#');

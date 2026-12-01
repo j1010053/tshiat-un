@@ -83,6 +83,15 @@ pub enum Tok {
     RepeatStar,
     #[token("!")]
     Bang,
+    /// `%`:capture 引用(`%1`)。緊貼在 term 之後時合成為 [`Tok::CaptureMark`]。
+    #[token("%")]
+    Percent,
+    /// 只由 [`lex_lines`] 合成:緊貼 term 的 `%`,區分定義 `[cons]%1` 與引用 `[cons] %1`。
+    #[token("\0%")]
+    CaptureMark,
+    /// 只由 [`lex_lines`] 合成:緊貼引用編號的 `<`,即 `%1<tone>` 的 tier 清單。
+    #[token("\0<")]
+    TierOpen,
 
     /// 識別字:字母開頭,可含字母/變音/數字/連字號(IPA 友善)。
     /// `Ø` 亦落入此類,由 parser 判為零特徵記號。
@@ -119,7 +128,13 @@ pub fn lex_lines(src: &str) -> Result<Vec<Vec<Tok>>, LexError> {
                     lines.push(std::mem::take(&mut cur));
                 }
             }
-            Ok(Tok::RepeatQuestion | Tok::RepeatPlus | Tok::RepeatStar) => {
+            Ok(
+                Tok::RepeatQuestion
+                | Tok::RepeatPlus
+                | Tok::RepeatStar
+                | Tok::CaptureMark
+                | Tok::TierOpen,
+            ) => {
                 // NUL-prefixed spellings are reserved for the synthetic variants above.
                 return Err(LexError {
                     at: span.start,
@@ -139,15 +154,30 @@ pub fn lex_lines(src: &str) -> Result<Vec<Vec<Tok>>, LexError> {
                             | Tok::Dot
                     )
                 });
-                let tok = if follows_term && span.start == previous_end {
-                    match tok {
-                        Tok::Question => Tok::RepeatQuestion,
-                        Tok::Plus => Tok::RepeatPlus,
-                        Tok::Star => Tok::RepeatStar,
-                        other => other,
+                let adjacent = span.start == previous_end;
+                // A capture may also close on a repeated term (`[cons]+%1`); the
+                // parser then asks for parentheses rather than misreading it.
+                let follows_repeat = cur.last().is_some_and(|previous| {
+                    matches!(
+                        previous,
+                        Tok::RepeatQuestion | Tok::RepeatPlus | Tok::RepeatStar
+                    )
+                });
+                let follows_reference_number = cur.len() >= 2
+                    && matches!(cur[cur.len() - 1], Tok::Int(_))
+                    && cur[cur.len() - 2] == Tok::Percent;
+                // A capture reference is a term too, so `%1+` reads as a repeater
+                // (which the lowering then rejects) rather than a stem boundary.
+                let repeatable = follows_term || follows_reference_number;
+                let tok = match tok {
+                    Tok::Question if repeatable && adjacent => Tok::RepeatQuestion,
+                    Tok::Plus if repeatable && adjacent => Tok::RepeatPlus,
+                    Tok::Star if repeatable && adjacent => Tok::RepeatStar,
+                    Tok::Percent if (follows_term || follows_repeat) && adjacent => {
+                        Tok::CaptureMark
                     }
-                } else {
-                    tok
+                    Tok::Lt if follows_reference_number && adjacent => Tok::TierOpen,
+                    other => other,
                 };
                 cur.push(tok);
             }
