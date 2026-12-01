@@ -76,6 +76,10 @@ choice: a => i / b _ d
 dock-t: dock tone&floating strategy nearest
 spr:    spread +nasal rightward blocked-by [-sonorant] within pword
 fill-t: fill tone Ø => M within pword
+lower-t: replace <tone>H => L / <tone>L _ <tone>L
+release-t: delink <tone>H / onset&[+voice] _
+lose-t: delete <tone>L // _ #
+clear-floats: delete tone&floating
 ocp:    merge adjacent-equal
 
 Scan tone along syllable within pword from right:
@@ -94,6 +98,20 @@ Spell-out:
 - 每個 simultaneous leaf 一次 commit；`Then:` 才開下一 leaf，`Else:` 依 match
   選第一支。trace 仍維持每條 named rule 一筆。
 - 浮游自體段合法且有原位記憶;錨點被刪 → 調浮游(stability)。
+- `delete` 刪除自體段，`replace` 改為同 tier 的值，`delink` 解除聯結。三者逐錨點
+  比對環境。若 H 同時掛在兩個莫拉，只有第二個命中 `replace H => L`，結果是前一個
+  莫拉保留 H，後一個帶 L。解除最後一條聯結會留下浮游 H，之後可用 `dock` 掛回。
+  同一拍解除多條聯結時，浮游原位取最左側被 `delink` 選中的錨點。
+- `<tone>H` 指定 tier 和值，`tone` 選整層，未限定的值須只在一個 tier 宣告。
+  預設選已聯結者，加 `&floating` 則只選浮游者。浮游調的音段環境使用其原位，
+  缺少原位時無法命中音段條件。`delink` 需要實際聯結，遇到浮游調時可繼續嘗試 `Else:`。
+- `/` 是正環境，`//` 是排除環境，`{p _, b _}` 表示擇一。音段環境在錨點涵蓋的
+  完整音段區間兩側比對。`<tone>H _ <tone>H` 讀取同 tier 上相鄰可見的兩個自體段，
+  `_~H` 檢查當前錨點的直接聯結，`_~<register>D` 可指定另一層。同側可寫音段序列
+  或同 tier 的值序列；兩側可以各用不同序列。同 tier 的值序列目前只支援固定長度。
+  跨詞比對須用 `stage: phrase` 並明寫 `##`。
+- 同一 leaf 的三種編輯共同讀取輸入快照，重疊的聯結由先寫的編輯取得。
+  `Then:` 才能依剛改出的值或浮游狀態再套用規則。
 - 空莫拉是可修復的暫態(補償性延長);spell-out 是純函數,雙莫拉 → `ː`。
 - lazy reparse:音段變動只標記過期,下一條讀韻律結構的規則比對前才依 `Parse`
   重剖;`dominate`/`release` 看舊結構;`reparse syllable` 可顯式重剖(tutorial 03)。

@@ -44,6 +44,9 @@ pub enum Action {
         tier: SymId,
         seq_idx: usize,
         anchor: AnchorRef,
+        /// A named detachment remembers this anchor and its owning brackets
+        /// if the node has no links after all simultaneous edge edits.
+        floating_origin: Option<smallvec::SmallVec<[usize; 2]>>,
     },
     /// 造一個新自體段。`at=None` 追加序列尾;`at=Some(i)` 插在前狀態第 `i` 項之前。
     /// `links` 為空 = 浮游(tonogenesis 的 `insert (L)`);非空 = 生成即掛。
@@ -54,6 +57,9 @@ pub enum Action {
         links: Links,
         /// 浮游原位記憶(I11 v2;`insert … near X` 寫入 X)。
         origin: Option<u32>,
+        /// For a whole-node replacement, copy the source's links and floating
+        /// provenance after edge updates in this commit. Otherwise use `links` and `origin`.
+        inherit_from: Option<usize>,
     },
     /// 刪一個自體段(連同其所有聯結邊)。commit 重建 `seq` 收攏後續索引(I10)。
     Delete { tier: SymId, seq_idx: usize },
