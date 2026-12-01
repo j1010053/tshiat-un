@@ -43,6 +43,9 @@ pub enum Action {
         links: Links,
         /// 浮游原位記憶(I11 v2;`insert … near X` 寫入 X)。
         origin: Option<u32>,
+        /// For a whole-node replacement, copy the source's links and floating
+        /// provenance after edge updates in this commit. Otherwise use `links` and `origin`.
+        inherit_from: Option<usize>,
     },
     /// 刪一個自體段(連同其所有聯結邊)。commit 重建 `seq` 收攏後續索引(I10)。
     Delete { tier: SymId, seq_idx: usize },

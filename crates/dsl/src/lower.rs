@@ -48,6 +48,12 @@ pub enum LoweredStmt {
         tier: SymId,
         val: ValId,
     },
+    TierEdit {
+        tier: SymId,
+        val: Option<ValId>,
+        floating: bool,
+        to: Option<ValId>,
+    },
     MergeAdjacentEqual {
         tier: SymId,
     },
@@ -143,6 +149,10 @@ pub enum LowerError {
     UnknownName(String),
     #[error("melody value {0:?} not found in any declared tier alphabet")]
     UnknownMelodyValue(String),
+    #[error("melody value {value:?} is not declared on tier {tier:?}")]
+    UnknownTierValue { tier: String, value: String },
+    #[error("rule {rule:?}: {what}")]
+    InvalidTierEdit { rule: String, what: String },
     #[error("rule {rule:?}: {what} is not supported in M0 step 4")]
     Unsupported { rule: String, what: String },
     #[error("feature space exhausted while declaring {0:?}")]
@@ -567,6 +577,80 @@ fn collect_environment_literals(environment: &RuleEnv, names: &mut Vec<String>) 
             collect_pattern_literals(pattern, names);
         }
     }
+}
+
+fn tier_value_id(env: &Env, tier: &MelodyTier, value: &str) -> Option<ValId> {
+    tier.alphabet
+        .iter()
+        .copied()
+        .find(|candidate| env.vals.resolve(*candidate) == Some(value))
+}
+
+fn lower_tier_edit(
+    env: &Env,
+    tiers: &[MelodyTier],
+    target: &TierEditTarget,
+    to: Option<&str>,
+    rule: &str,
+) -> Result<LoweredStmt, LowerError> {
+    let invalid = |what| LowerError::InvalidTierEdit {
+        rule: rule.to_owned(),
+        what,
+    };
+    let name = target.name.as_str();
+    if name == "Ø" || (name == "floating" && target.tier.is_none()) {
+        return Err(invalid("expected a tier name or <tier>value".into()));
+    }
+    let named_tier = |name| {
+        tiers
+            .iter()
+            .find(|tier| env.syms.resolve(tier.name) == Some(name))
+    };
+    let tier_value = |tier: &MelodyTier, value: &str| {
+        tier_value_id(env, tier, value).ok_or_else(|| LowerError::UnknownTierValue {
+            tier: env.syms.resolve(tier.name).unwrap_or("?").to_owned(),
+            value: value.to_owned(),
+        })
+    };
+
+    let (tier, val) = if let Some(qualifier) = target.tier.as_deref() {
+        let tier =
+            named_tier(qualifier).ok_or_else(|| LowerError::UnknownName(qualifier.to_owned()))?;
+        (tier, Some(tier_value(tier, name)?))
+    } else if let Some(tier) = named_tier(name) {
+        (tier, None)
+    } else {
+        let mut matches = tiers
+            .iter()
+            .filter_map(|tier| tier_value_id(env, tier, name).map(|val| (tier, Some(val))));
+        let matched = matches
+            .next()
+            .ok_or_else(|| LowerError::UnknownName(name.to_owned()))?;
+        if matches.next().is_some() {
+            return Err(invalid(format!(
+                "melody value {name:?} is declared on multiple tiers; qualify it as <tier>{name}"
+            )));
+        }
+        matched
+    };
+    if tiers
+        .iter()
+        .filter(|candidate| candidate.name == tier.name)
+        .nth(1)
+        .is_some()
+    {
+        let tier_name = env.syms.resolve(tier.name).unwrap_or("?");
+        return Err(invalid(format!(
+            "melody tier {tier_name:?} is declared more than once"
+        )));
+    }
+    let to = to.map(|value| tier_value(tier, value)).transpose()?;
+    Ok(LoweredStmt::TierEdit {
+        tier: tier.name,
+        val,
+        floating: target.floating,
+        to,
+    })
 }
 
 pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
@@ -1004,6 +1088,18 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                             return Err(unsupported("fill value not in tier alphabet"));
                         }
                         stmts.push(LoweredStmt::Fill { tier: t, val: vid });
+                    }
+                    Stmt::TierEdit { target, to } => {
+                        if rule_filter.is_some() {
+                            return Err(unsupported("tier edit with a segment filter"));
+                        }
+                        stmts.push(lower_tier_edit(
+                            &env,
+                            &tiers,
+                            target,
+                            to.as_deref(),
+                            &r.name,
+                        )?);
                     }
                     Stmt::MergeAdjacentEqual => {
                         // M0:單 tier 檔案;多 tier 時需受詞消歧(D26),暫取唯一 tier

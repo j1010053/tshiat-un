@@ -341,6 +341,42 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .then(kw("within").ignore_then(ident()).or_not())
         .map(|((tier, val), within)| Stmt::Fill { tier, val, within });
 
+    let named_target = ident()
+        .delimited_by(just(Tok::Lt), just(Tok::Gt))
+        .or_not()
+        .then(atom());
+    let floating_first = kw("floating")
+        .then_ignore(just(Tok::Amp))
+        .ignore_then(named_target.clone())
+        .map(|(tier, name)| TierEditTarget {
+            tier,
+            name,
+            floating: true,
+        });
+    let edit_target = floating_first
+        .or(named_target
+            .then(just(Tok::Amp).ignore_then(kw("floating")).or_not())
+            .map(|((tier, name), floating)| TierEditTarget {
+                tier,
+                name,
+                floating: floating.is_some(),
+            }))
+        .boxed();
+    // Match the whole statement so either keyword can still be a segment symbol.
+    let delete = kw("delete")
+        .ignore_then(edit_target.clone())
+        .then_ignore(end())
+        .map(|target| Stmt::TierEdit { target, to: None });
+    let replace = kw("replace")
+        .ignore_then(edit_target)
+        .then_ignore(just(Tok::Arrow))
+        .then(atom())
+        .then_ignore(end())
+        .map(|(target, to)| Stmt::TierEdit {
+            target,
+            to: Some(to),
+        });
+
     let merge = kw("merge")
         .then(kw("adjacent-equal"))
         .to(Stmt::MergeAdjacentEqual);
@@ -405,7 +441,8 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .map(|((from, to), env)| Stmt::Rewrite { from, to, env });
 
     choice((
-        stage, insert, dock, fill, merge, spread, shift, dominate, scan_assoc, rewrite,
+        stage, insert, dock, fill, delete, replace, merge, spread, shift, dominate, scan_assoc,
+        rewrite,
     ))
 }
 
@@ -548,6 +585,8 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         .map(|m| HeaderModifier::Filter(Selector(vec![Element::Matrix(m)])))
         .or(choice((kw("propagate"), kw("Propagate"))).to(HeaderModifier::Propagate));
 
+    // Reuse the statement parser for standalone statements and inline blocks.
+    let statement = stmt().boxed();
     let header = ident()
         .try_map(|s, span| {
             if s == "stage" {
@@ -558,7 +597,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         })
         .then(header_modifier.repeated())
         .then_ignore(just(Tok::Colon))
-        .then(stmt().or_not())
+        .then(statement.clone().or_not())
         .map(|((name, modifiers), inline)| {
             let mut filter = None;
             let mut propagate = false;
@@ -594,7 +633,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         just(Tok::LBrace)
             .then_ignore(end())
             .map(|_| (None::<Stmt>, true)),
-        stmt().or_not().map(|inline| (inline, false)),
+        statement.clone().or_not().map(|inline| (inline, false)),
     )))
     .map(
         |((kind, propagate), (inline, open_group))| Line::BlockBoundary {
@@ -618,7 +657,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         block_boundary,
         group_open,
         group_close,
-        stmt().map(Line::Stmt),
+        statement.map(Line::Stmt),
         header,
     ))
     .then_ignore(end())

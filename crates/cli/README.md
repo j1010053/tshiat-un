@@ -74,6 +74,9 @@ choice: a => i / b _ d
 dock-t: dock tone&floating strategy nearest
 spr:    spread +nasal rightward blocked-by [-sonorant] within pword
 fill-t: fill tone Ø => M within pword
+lower-t: replace <tone>H => L
+lose-t: delete <tone>L
+clear-floats: delete tone&floating
 ocp:    merge adjacent-equal
 
 Scan tone along syllable within pword from right:
@@ -92,6 +95,11 @@ Spell-out:
 - 每個 simultaneous leaf 一次 commit；`Then:` 才開下一 leaf，`Else:` 依 match
   選第一支。trace 仍維持每條 named rule 一筆。
 - 浮游自體段合法且有原位記憶;錨點被刪 → 調浮游(stability)。
+- `delete` 刪除選中的自體段，`replace` 改為同 tier 的值並保留聯結及浮游原位。
+  `<tone>H` 指定 tier 和值，`tone` 選取整個 tier 中可見的自體段，省略 tier 的值
+  必須只在一個 tier 宣告。預設選已聯結者，加 `&floating` 則只選浮游者。
+  同一 leaf 中 `delete` 和 `replace` 的目標重疊時，先寫的語句優先。共用自體段
+  只改動作用域內的聯結。
 - 空莫拉是可修復的暫態(補償性延長);spell-out 是純函數,雙莫拉 → `ː`。
 
 ## 驗證

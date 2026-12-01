@@ -117,6 +117,14 @@ pub struct RuleEnv {
     pub negative: Vec<EnvBranch>,
 }
 
+/// A tier name, a bare melody value, or a value qualified by its tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierEditTarget {
+    pub tier: Option<String>,
+    pub name: String,
+    pub floating: bool,
+}
+
 /// 規則內語句。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stmt {
@@ -139,6 +147,11 @@ pub enum Stmt {
         tier: String,
         val: String,
         within: Option<String>,
+    },
+    /// `delete <selector>` or `replace <selector> => <value>`.
+    TierEdit {
+        target: TierEditTarget,
+        to: Option<String>,
     },
     /// `merge adjacent-equal`
     MergeAdjacentEqual,

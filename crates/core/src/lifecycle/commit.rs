@@ -489,6 +489,7 @@ fn apply_tier(
                 val,
                 links,
                 origin,
+                inherit_from,
             } if *t == tier => {
                 let pos = at.unwrap_or(seq_len);
                 if pos > seq_len {
@@ -498,22 +499,38 @@ fn apply_tier(
                         len: seq_len,
                     });
                 }
-                let mut links: Links = links.clone();
-                normalize_links(&mut links);
-                let origin_morphs = origin
-                    .map(|index| {
-                        origin_morphs_for_anchor(
-                            after,
-                            AnchorRef::new(after.melodies[ti].anchor, index),
-                        )
-                    })
-                    .unwrap_or_default();
-                ins_before[pos].push(Autoseg {
-                    val: *val,
-                    links,
-                    origin: *origin,
-                    origin_morphs,
-                });
+                let inserted =
+                    if let Some(idx) = *inherit_from {
+                        let source = after.melodies[ti].seq.get(idx).ok_or(
+                            EngineError::SeqIndexOutOfRange {
+                                tier,
+                                idx,
+                                len: seq_len,
+                            },
+                        )?;
+                        Autoseg {
+                            val: *val,
+                            ..source.clone()
+                        }
+                    } else {
+                        let mut links = links.clone();
+                        normalize_links(&mut links);
+                        let origin_morphs = origin
+                            .map(|index| {
+                                origin_morphs_for_anchor(
+                                    after,
+                                    AnchorRef::new(after.melodies[ti].anchor, index),
+                                )
+                            })
+                            .unwrap_or_default();
+                        Autoseg {
+                            val: *val,
+                            links,
+                            origin: *origin,
+                            origin_morphs,
+                        }
+                    };
+                ins_before[pos].push(inserted);
             }
             _ => {}
         }
