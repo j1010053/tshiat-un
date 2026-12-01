@@ -107,7 +107,9 @@ pub struct Program {
     pub env: Env,
     /// 每個 Melody 宣告一個模板;造詞時 clone 進 `Word::melodies`。
     pub tiers: Vec<MelodyTier>,
+    pub deromanizer: Vec<LoweredRule>,
     pub rules: Vec<LoweredRule>,
+    pub romanizer: Vec<LoweredRule>,
     /// 類別(如 `vowel`,暫定音節化會用)。
     pub classes: HashMap<String, Vec<SymId>>,
     /// Spell-out 宣告(C10);None = 檔內未宣告(CLI 不拼讀)。
@@ -145,6 +147,10 @@ pub enum LowerError {
     UnknownMelodyValue(String),
     #[error("rule {rule:?}: {what} is not supported in M0 step 4")]
     Unsupported { rule: String, what: String },
+    /// 規則本身寫錯(而非功能未實作),故不套「尚未支援」的外層句。
+    /// 對齊 Lexurgy:長度不符丟 `InvalidTransformation`,不是 unsupported。
+    #[error("rule {rule:?}: {what}")]
+    InvalidRewrite { rule: String, what: String },
     #[error("feature space exhausted while declaring {0:?}")]
     FeatureSpace(String),
     #[error("invalid stage {0:?} (expected stem|word|phrase)")]
@@ -338,6 +344,9 @@ fn lower_seq_pattern(
             max: term.repeat.max,
         };
         let kind = match term.selector.0.as_slice() {
+            // `*` on the matcher side is Lexurgy's empty element: the gap an
+            // insertion fills. On the emitter side the same glyph deletes.
+            [Element::Star] => SeqTermKind::Empty,
             [Element::Boundary] => SeqTermKind::Boundary,
             [Element::InterWordBoundary] => SeqTermKind::InterWordBoundary,
             [Element::StemBoundary] => SeqTermKind::StemBoundary,
@@ -435,41 +444,6 @@ fn lower_seq_output(
         result.push(out);
     }
     Ok(result)
-}
-
-fn validate_literal_output_capacity(
-    input: &SeqPattern,
-    output: &[SeqOut],
-    rule: &str,
-) -> Result<(), LowerError> {
-    for (term, out) in input.0.iter().zip(output) {
-        let emitted = match out {
-            SeqOut::Symbol(_) => 1,
-            SeqOut::Symbols(symbols) => symbols.len(),
-            SeqOut::Subs(_) | SeqOut::Delete => continue,
-        };
-        let width = match &term.kind {
-            SeqTermKind::Segment(_) => 1,
-            SeqTermKind::Literal(symbols) => symbols.len(),
-            SeqTermKind::Boundary
-            | SeqTermKind::InterWordBoundary
-            | SeqTermKind::StemBoundary
-            | SeqTermKind::PhraseBoundary
-            | SeqTermKind::SylBoundary => 0,
-        };
-        // A zero-occurrence optional match emits nothing. For every nonempty match,
-        // at least max(min, 1) repetitions are present.
-        let available = width.saturating_mul(term.repeat.min.max(1));
-        if emitted > available {
-            return Err(LowerError::Unsupported {
-                rule: rule.to_owned(),
-                what: format!(
-                    "literal output expansion from at least {available} to {emitted} segments"
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 fn lower_seq_env(
@@ -676,7 +650,13 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
         }
     }
     let mut opaque_literals = Vec::new();
-    for rule in file.rules.iter().filter(|rule| rule.scan.is_none()) {
+    let all_segmental_rules = file
+        .deromanizer
+        .iter()
+        .chain(file.rules.iter())
+        .chain(file.romanizer.iter())
+        .filter(|rule| rule.scan.is_none());
+    for rule in all_segmental_rules {
         for statement in rule.body.statements() {
             if let Stmt::Rewrite {
                 from,
@@ -750,8 +730,28 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     };
 
     // ── 規則 ──
+    let mut deromanizer_rules = Vec::new();
     let mut rules = Vec::new();
-    for r in &file.rules {
+    let mut romanizer_rules = Vec::new();
+
+    #[derive(Clone, Copy)]
+    enum RuleSection { Deromanizer, Main, Romanizer }
+    let sections = file
+        .deromanizer
+        .iter()
+        .map(|r| (RuleSection::Deromanizer, r))
+        .chain(file.rules.iter().map(|r| (RuleSection::Main, r)))
+        .chain(file.romanizer.iter().map(|r| (RuleSection::Romanizer, r)));
+    macro_rules! push_rule {
+        ($section:expr, $rule:expr) => {
+            match $section {
+                RuleSection::Deromanizer => deromanizer_rules.push($rule),
+                RuleSection::Main => rules.push($rule),
+                RuleSection::Romanizer => romanizer_rules.push($rule),
+            }
+        };
+    }
+    for (rule_section, r) in sections {
         let unsupported = |what: &str| LowerError::Unsupported {
             rule: r.name.clone(),
             what: what.to_owned(),
@@ -864,7 +864,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                     }
                     other => return Err(unsupported(&format!("in Scan block: {other:?}"))),
                 };
-                rules.push(LoweredRule {
+                push_rule!(rule_section, LoweredRule {
                     name: format!("{}#{}", r.name, k + 1),
                     stage: Stage::default(),
                     propagate: false,
@@ -1134,9 +1134,45 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                         let mut alternatives = Vec::new();
                         for (input, output) in pairs {
                             let input = lower_seq_pattern(&env, &names, &classes, input, &r.name)?;
+                            // Boundaries assert something about a position, so
+                            // they only mean anything relative to the target —
+                            // i.e. in the environment, where the side they sit
+                            // on picks the domain end they refer to.
+                            if let Some(name) =
+                                input.0.iter().find_map(|term| term.kind.boundary_name())
+                            {
+                                return Err(LowerError::Unsupported {
+                                    rule: r.name.clone(),
+                                    what: format!(
+                                        "boundary {name} in rewrite input \
+                                         (write it in the environment)"
+                                    ),
+                                });
+                            }
                             let output = lower_seq_output(&env, &names, output, &r.name)?;
                             if input.0.len() != output.len() {
-                                return Err(unsupported("mismatched rewrite sequence lengths"));
+                                let has_empty =
+                                    input.0.iter().any(|t| matches!(t.kind, SeqTermKind::Empty));
+                                let what = if has_empty && output.len() > input.0.len() {
+                                    format!(
+                                        "input has {} element(s) but output has {}; \
+                                         to insert multiple segments, write them as one \
+                                         token (e.g. `* => er`, not `* => e r`)",
+                                        input.0.len(),
+                                        output.len(),
+                                    )
+                                } else {
+                                    format!(
+                                        "input has {} element(s) but output has {} \
+                                         — both sides of `=>` must have equal length",
+                                        input.0.len(),
+                                        output.len(),
+                                    )
+                                };
+                                return Err(LowerError::InvalidRewrite {
+                                    rule: r.name.clone(),
+                                    what,
+                                });
                             }
                             if rule_filter.is_some()
                                 && input
@@ -1148,7 +1184,14 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                                     "multi-segment literal in filtered rule input",
                                 ));
                             }
-                            validate_literal_output_capacity(&input, &output, &r.name)?;
+                            if input.0.iter().zip(&output).any(|(term, out)| {
+                                matches!(term.kind, SeqTermKind::Empty)
+                                    && matches!(out, SeqOut::Subs(_))
+                            }) {
+                                return Err(unsupported(
+                                    "feature matrix output paired with an empty element                                      (nothing to modify)",
+                                ));
+                            }
                             alternatives.push(SeqRewriteClause {
                                 input,
                                 output,
@@ -1171,7 +1214,7 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
             Ok(stmts)
         };
         let body = r.body.try_map(&mut lower_leaf)?;
-        rules.push(LoweredRule {
+        push_rule!(rule_section, LoweredRule {
             name: r.name.clone(),
             stage,
             propagate: r.propagate,
@@ -1297,7 +1340,9 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     Ok(Program {
         env,
         tiers,
+        deromanizer: deromanizer_rules,
         rules,
+        romanizer: romanizer_rules,
         classes,
         spellout,
         parse_cfg,

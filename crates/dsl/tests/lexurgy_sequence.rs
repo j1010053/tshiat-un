@@ -52,6 +52,31 @@ swap:
     assert_eq!(change(source, "pfai"), "bia");
 }
 
+/// A propagating rule that never settles reports the trail that got it there —
+/// the shape of the divergence is only visible in the trajectory.
+#[test]
+fn a_propagation_cycle_reports_the_last_few_versions() {
+    let source = r#"
+Feature Type(*cons, vowel)
+Symbol p
+Symbol a [vowel]
+Symbol e [vowel]
+
+swap propagate:
+    {a, e} => {e, a}
+"#;
+    let program = compile(source).expect("rule file should compile");
+    let word = build_word(&program, "apa").expect("word should build");
+    let error = run_program(&program, word).expect_err("swapping never settles");
+
+    let message = error.to_string();
+    assert!(message.contains("entered a cycle"), "unexpected: {message}");
+    assert!(
+        message.ends_with("apa -> epe -> apa"),
+        "unexpected: {message}"
+    );
+}
+
 #[test]
 fn alpha_feature_copy_filter_and_propagation_reach_fixed_point() {
     let source = r#"
@@ -208,7 +233,7 @@ second:
 }
 
 #[test]
-fn segment_increasing_literal_replacement_is_rejected() {
+fn segment_increasing_literal_replacement_expands_via_insert() {
     let source = r#"
 Feature Type(*cons, vowel)
 Symbol a [vowel]
@@ -219,5 +244,14 @@ Class vowel {a}
 expand:
     a => bc
 "#;
-    assert!(compile(source).is_err());
+    let program = compile(source).expect("1-to-N expansion should compile");
+    let word = build_word(&program, "a").expect("word should build");
+    let steps = run_program(&program, word).expect("derivation should run");
+    let last = &steps.last().expect("one rule").word;
+    let result: String = last
+        .skeleton
+        .iter()
+        .filter_map(|seg| program.env.syms.resolve(seg.sym))
+        .collect();
+    assert_eq!(result, "bc");
 }

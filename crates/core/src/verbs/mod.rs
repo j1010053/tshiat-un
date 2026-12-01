@@ -13,7 +13,7 @@
 //! 環境選擇子在本步驟為最小內容定址(8.1 所需的 `onset&[特徵]`);
 //! 一般 selector 由 DSL AST 驅動(步驟 4+),屆時本模組函數改吃 AST 參數。
 
-use crate::lifecycle::{Action, EngineError};
+use crate::lifecycle::{Action, EngineError, InsertAffinity};
 use crate::primitives;
 use crate::repr::feature::FeatBits;
 use crate::repr::intern::{SymId, ValId};
@@ -72,6 +72,10 @@ pub struct SegPredicate {
 pub enum SeqTermKind {
     Segment(SegPredicate),
     Literal(Vec<SymId>),
+    /// Lexurgy's empty element (`*`) on the matcher side: the point between two
+    /// adjacent segments. Zero width, matches everywhere, and pairs with a
+    /// non-empty emitter to *insert*.
+    Empty,
     /// Edge of a prosodic word (`#`).
     Boundary,
     /// Actual seam between adjacent prosodic words (`##`).
@@ -91,6 +95,33 @@ pub struct SeqTerm {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeqPattern(pub Vec<SeqTerm>);
+
+impl SeqTermKind {
+    /// Source spelling if this term is a structural assertion — a domain *edge*
+    /// (`#`/`||`/`.`) or a *seam* between two domains (`##`/`+`). All five are
+    /// zero-width: they assert something about the position rather than
+    /// consuming segments, which is why they only belong in an environment.
+    pub fn boundary_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Boundary => Some("#"),
+            Self::InterWordBoundary => Some("##"),
+            Self::StemBoundary => Some("+"),
+            Self::PhraseBoundary => Some("||"),
+            Self::SylBoundary => Some("."),
+            Self::Segment(_) | Self::Literal(_) | Self::Empty => None,
+        }
+    }
+}
+
+impl SeqPattern {
+    /// Whether this pattern carries an empty element, i.e. whether a zero-width
+    /// overall match is meaningful (an insertion) rather than a no-op.
+    pub fn inserts(&self) -> bool {
+        self.0
+            .iter()
+            .any(|term| matches!(term.kind, SeqTermKind::Empty))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeqEnvBranch {
@@ -502,7 +533,17 @@ impl SegPredicate {
 struct SeqMatch {
     end: usize,
     groups: Vec<Vec<usize>>,
+    /// Skeleton coordinate each term started at, parallel to `groups`. Only a
+    /// zero-width term needs it: it is where an empty element would insert.
+    points: Vec<usize>,
     bindings: FeatureBindings,
+}
+
+/// Skeleton coordinate an empty element matched at axis position `pos` inserts
+/// before. Under a rule filter the axis is sparse, so the coordinate is pinned
+/// to the *following* axis segment (the end of the scope past the last one).
+fn insertion_coordinate(scope: ExecutionScope, axis: &[usize], pos: usize) -> usize {
+    axis.get(pos).copied().unwrap_or(scope.hi as usize)
 }
 
 fn boundary_interval(scope: ExecutionScope, axis: &[usize], pos: usize) -> Option<(u32, u32)> {
@@ -638,16 +679,49 @@ impl MatchCursor {
     }
 }
 
+/// Which side of a domain an edge assertion refers to.
+///
+/// A domain edge is a single coordinate, so position alone cannot say whether
+/// it opens or closes the domain — and for a zero-width match (an insertion)
+/// there is no target geometry to settle it either. The environment supplies
+/// the side instead: what precedes the target is a left edge, what follows it
+/// is a right edge. `* => er / _ #` therefore appends only word-finally.
+/// A *seam* (`##`, `+`) is a single coordinate shared by the domain that ends
+/// and the one that begins, so both sides select it and only the insertion
+/// affinity distinguishes them. An *edge* (`#`, `||`, `.`) picks one end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeSide {
+    Left,
+    Right,
+    /// No side implied. Lowering keeps boundaries out of the target pattern, so
+    /// this is only reachable from a hand-built IR.
+    Any,
+}
+
+impl EdgeSide {
+    /// Pick the edges of `[lo, hi)` this side admits.
+    fn edges(self, lo: u32, hi: u32) -> smallvec::SmallVec<[u32; 2]> {
+        match self {
+            EdgeSide::Left => smallvec::smallvec![lo],
+            EdgeSide::Right => smallvec::smallvec![hi],
+            EdgeSide::Any => smallvec::smallvec![lo, hi],
+        }
+    }
+}
+
 fn zero_width_matches(
     w: &Word,
     scope: ExecutionScope,
     axis: &[usize],
     pos: usize,
     kind: &SeqTermKind,
+    side: EdgeSide,
 ) -> bool {
     match kind {
         SeqTermKind::Boundary => {
-            let coordinates = word_brackets(w).into_iter().flat_map(|(lo, hi)| [lo, hi]);
+            let coordinates = word_brackets(w)
+                .into_iter()
+                .flat_map(|(lo, hi)| side.edges(lo, hi));
             coordinate_matches(scope, axis, pos, coordinates)
         }
         SeqTermKind::InterWordBoundary => {
@@ -672,16 +746,20 @@ fn zero_width_matches(
             coordinate_matches(scope, axis, pos, coordinates)
         }
         SeqTermKind::PhraseBoundary => {
-            coordinate_matches(scope, axis, pos, [0, w.skeleton.len() as u32])
+            let coordinates = side.edges(0, w.skeleton.len() as u32);
+            coordinate_matches(scope, axis, pos, coordinates)
         }
         SeqTermKind::SylBoundary => {
             let coordinates = w
                 .prosody
                 .syllables
                 .iter()
-                .flat_map(|syllable| [syllable.lo, syllable.hi]);
+                .flat_map(|syllable| side.edges(syllable.lo, syllable.hi));
             coordinate_matches(scope, axis, pos, coordinates)
         }
+        // An empty element sits between any two adjacent segments, so it holds at
+        // every coordinate on the axis (including both outer edges).
+        SeqTermKind::Empty => true,
         SeqTermKind::Segment(_) | SeqTermKind::Literal(_) => false,
     }
 }
@@ -693,13 +771,15 @@ fn match_term_once(
     term: &SeqTerm,
     pos: usize,
     bindings: &FeatureBindings,
+    side: EdgeSide,
 ) -> Option<(usize, FeatureBindings, Vec<usize>)> {
     match &term.kind {
-        SeqTermKind::Boundary
+        SeqTermKind::Empty
+        | SeqTermKind::Boundary
         | SeqTermKind::InterWordBoundary
         | SeqTermKind::StemBoundary
         | SeqTermKind::PhraseBoundary
-        | SeqTermKind::SylBoundary => zero_width_matches(w, scope, axis, pos, &term.kind)
+        | SeqTermKind::SylBoundary => zero_width_matches(w, scope, axis, pos, &term.kind, side)
             .then(|| (pos, bindings.clone(), Vec::new())),
         SeqTermKind::Segment(pred) => {
             let idx = *axis.get(pos)?;
@@ -741,7 +821,9 @@ fn collect_pattern_terms(
     pos: usize,
     bindings: FeatureBindings,
     groups: Vec<Vec<usize>>,
+    points: Vec<usize>,
     cursor: MatchCursor,
+    side: EdgeSide,
     states: &mut usize,
     results: &mut Vec<SeqMatch>,
 ) -> Result<(), EngineError> {
@@ -750,11 +832,13 @@ fn collect_pattern_terms(
         results.push(SeqMatch {
             end: pos,
             groups,
+            points,
             bindings,
         });
         return Ok(());
     }
     let term = &pattern.0[term_idx];
+    let point = insertion_coordinate(scope, axis, pos);
     let remaining = axis.len().saturating_sub(pos);
     let capacity = match &term.kind {
         SeqTermKind::Segment(_) => remaining,
@@ -777,7 +861,7 @@ fn collect_pattern_terms(
         let mut ok = true;
         for _ in 0..count {
             let Some((next, b, indices)) =
-                match_term_once(w, scope, axis, term, at, &next_bindings)
+                match_term_once(w, scope, axis, term, at, &next_bindings, side)
             else {
                 ok = false;
                 break;
@@ -803,6 +887,8 @@ fn collect_pattern_terms(
         }
         let mut next_groups = groups.clone();
         next_groups.push(matched);
+        let mut next_points = points.clone();
+        next_points.push(point);
         collect_pattern_terms(
             w,
             scope,
@@ -812,7 +898,9 @@ fn collect_pattern_terms(
             at,
             next_bindings,
             next_groups,
+            next_points,
             next_cursor,
+            side,
             states,
             results,
         )?;
@@ -828,6 +916,7 @@ fn match_pattern(
     start: usize,
     bindings: FeatureBindings,
     neighboring_segment: Option<usize>,
+    side: EdgeSide,
 ) -> Result<Vec<SeqMatch>, EngineError> {
     let mut states = 0;
     let mut results = Vec::new();
@@ -840,7 +929,9 @@ fn match_pattern(
         start,
         bindings,
         Vec::new(),
+        Vec::new(),
         MatchCursor::next_to(neighboring_segment),
+        side,
         &mut states,
         &mut results,
     )?;
@@ -854,13 +945,15 @@ fn match_term_once_backward(
     term: &SeqTerm,
     pos: usize,
     bindings: &FeatureBindings,
+    side: EdgeSide,
 ) -> Option<(usize, FeatureBindings, Vec<usize>)> {
     match &term.kind {
-        SeqTermKind::Boundary
+        SeqTermKind::Empty
+        | SeqTermKind::Boundary
         | SeqTermKind::InterWordBoundary
         | SeqTermKind::StemBoundary
         | SeqTermKind::PhraseBoundary
-        | SeqTermKind::SylBoundary => zero_width_matches(w, scope, axis, pos, &term.kind)
+        | SeqTermKind::SylBoundary => zero_width_matches(w, scope, axis, pos, &term.kind, side)
             .then(|| (pos, bindings.clone(), Vec::new())),
         SeqTermKind::Segment(pred) => {
             let previous = pos.checked_sub(1)?;
@@ -890,6 +983,7 @@ fn collect_pattern_terms_backward(
     pos: usize,
     bindings: FeatureBindings,
     cursor: MatchCursor,
+    side: EdgeSide,
     states: &mut usize,
     results: &mut Vec<FeatureBindings>,
 ) -> Result<(), EngineError> {
@@ -918,7 +1012,7 @@ fn collect_pattern_terms_backward(
         let mut ok = true;
         for _ in 0..count {
             let Some((next, updated, indices)) =
-                match_term_once_backward(w, scope, axis, term, at, &next_bindings)
+                match_term_once_backward(w, scope, axis, term, at, &next_bindings, side)
             else {
                 ok = false;
                 break;
@@ -947,6 +1041,7 @@ fn collect_pattern_terms_backward(
                 at,
                 next_bindings,
                 next_cursor,
+                side,
                 states,
                 results,
             )?;
@@ -963,6 +1058,7 @@ fn match_pattern_ending(
     end: usize,
     bindings: FeatureBindings,
     neighboring_segment: Option<usize>,
+    side: EdgeSide,
 ) -> Result<Vec<FeatureBindings>, EngineError> {
     let mut states = 0;
     let mut results = Vec::new();
@@ -975,10 +1071,38 @@ fn match_pattern_ending(
         end,
         bindings,
         MatchCursor::next_to(neighboring_segment),
+        side,
         &mut states,
         &mut results,
     )?;
     Ok(results)
+}
+
+/// Which side's domains an insertion licensed by this branch joins.
+///
+/// A left-edge assertion immediately before the target (`# _`, `a ## _`) says
+/// the gap *opens* the domain that follows, so the new segment belongs to it.
+/// Everything else leaves the gap closing the domain on its left.
+fn branch_affinity(branch: &SeqEnvBranch) -> InsertAffinity {
+    let opens_a_domain = branch
+        .pre
+        .as_ref()
+        .and_then(|pre| pre.0.last())
+        .is_some_and(|term| {
+            matches!(
+                term.kind,
+                SeqTermKind::Boundary
+                    | SeqTermKind::InterWordBoundary
+                    | SeqTermKind::StemBoundary
+                    | SeqTermKind::PhraseBoundary
+                    | SeqTermKind::SylBoundary
+            )
+        });
+    if opens_a_domain {
+        InsertAffinity::Right
+    } else {
+        InsertAffinity::Left
+    }
 }
 
 fn env_branch_matches(
@@ -994,16 +1118,33 @@ fn env_branch_matches(
 ) -> Result<Option<FeatureBindings>, EngineError> {
     let pre_bindings = match &branch.pre {
         None => vec![bindings],
-        Some(pre) => match_pattern_ending(w, scope, axis, pre, start, bindings, first_target)?,
+        Some(pre) => match_pattern_ending(
+            w,
+            scope,
+            axis,
+            pre,
+            start,
+            bindings,
+            first_target,
+            EdgeSide::Left,
+        )?,
     };
     for bindings in pre_bindings {
         match &branch.post {
             None => return Ok(Some(bindings)),
             Some(post) => {
-                if let Some(matched) =
-                    match_pattern(w, scope, axis, post, end, bindings, last_target)?
-                        .into_iter()
-                        .next()
+                if let Some(matched) = match_pattern(
+                    w,
+                    scope,
+                    axis,
+                    post,
+                    end,
+                    bindings,
+                    last_target,
+                    EdgeSide::Right,
+                )?
+                .into_iter()
+                .next()
                 {
                     return Ok(Some(matched.bindings));
                 }
@@ -1023,9 +1164,9 @@ fn environment_matches(
     bindings: FeatureBindings,
     first_target: Option<usize>,
     last_target: Option<usize>,
-) -> Result<Option<FeatureBindings>, EngineError> {
+) -> Result<Option<(FeatureBindings, InsertAffinity)>, EngineError> {
     let positive = if env.positive.is_empty() {
-        Some(bindings)
+        Some((bindings, InsertAffinity::Left))
     } else {
         let mut found = None;
         for branch in &env.positive {
@@ -1040,13 +1181,13 @@ fn environment_matches(
                 first_target,
                 last_target,
             )? {
-                found = Some(bindings);
+                found = Some((bindings, branch_affinity(branch)));
                 break;
             }
         }
         found
     };
-    let Some(positive) = positive else {
+    let Some((positive, affinity)) = positive else {
         return Ok(None);
     };
     for branch in &env.negative {
@@ -1066,15 +1207,34 @@ fn environment_matches(
             return Ok(None);
         }
     }
-    Ok(Some(positive))
+    Ok(Some((positive, affinity)))
 }
 
 #[derive(Debug, Clone)]
 struct RewriteCandidate<'a> {
+    input: &'a SeqPattern,
+    affinity: InsertAffinity,
     groups: Vec<Vec<usize>>,
+    points: Vec<usize>,
     bindings: FeatureBindings,
     output: &'a [SeqOut],
     claimed: Vec<usize>,
+    /// Skeleton coordinates this candidate inserts at; claimed independently of
+    /// `claimed` so two rules cannot fill the same gap twice.
+    claimed_points: Vec<usize>,
+}
+
+/// Segments an empty element emits, in order, at one insertion point.
+fn insertion_symbols(out: &SeqOut) -> Result<&[SymId], EngineError> {
+    match out {
+        SeqOut::Symbol(sym) => Ok(std::slice::from_ref(sym)),
+        SeqOut::Symbols(symbols) => Ok(symbols),
+        // `* => *` matches a gap and emits nothing: a deliberate no-op.
+        SeqOut::Delete => Ok(&[]),
+        // Feature substitution needs a segment to modify; the lowering rejects
+        // this pairing, so reaching here means the IR was built by hand.
+        SeqOut::Subs(_) => Err(EngineError::EmptyElementSubstitution),
+    }
 }
 
 fn candidate_actions(
@@ -1083,7 +1243,23 @@ fn candidate_actions(
     candidate: &RewriteCandidate<'_>,
 ) -> Result<Vec<Action>, EngineError> {
     let mut actions = Vec::new();
-    for (group, out) in candidate.groups.iter().zip(candidate.output) {
+    for (index, (group, out)) in candidate.groups.iter().zip(candidate.output).enumerate() {
+        if matches!(
+            candidate.input.0.get(index).map(|term| &term.kind),
+            Some(SeqTermKind::Empty)
+        ) {
+            let at = candidate.points[index];
+            for &sym in insertion_symbols(out)? {
+                let feats = inv.feats_of(sym).unwrap_or_default();
+                actions.push(Action::SegInsert {
+                    at,
+                    sym,
+                    feats,
+                    affinity: candidate.affinity,
+                });
+            }
+            continue;
+        }
         match out {
             SeqOut::Delete => {
                 actions.extend(group.iter().copied().map(|idx| Action::SegDelete { idx }));
@@ -1102,26 +1278,31 @@ fn candidate_actions(
             }
             SeqOut::Symbols(symbols) => {
                 if group.is_empty() {
-                    // Conditional output paired with a zero-occurrence optional target.
                     continue;
-                }
-                if symbols.len() > group.len() {
-                    return Err(EngineError::SegmentalExpansionUnsupported {
-                        idx: group[0],
-                        matched: group.len(),
-                        output: symbols.len(),
-                    });
                 }
                 for (&idx, &sym) in group.iter().zip(symbols) {
                     let feats = inv.feats_of(sym).unwrap_or_default();
                     actions.push(Action::SegRewrite { idx, sym, feats });
                 }
-                actions.extend(
-                    group[symbols.len()..]
-                        .iter()
-                        .copied()
-                        .map(|idx| Action::SegDelete { idx }),
-                );
+                if symbols.len() > group.len() {
+                    let insert_at = *group.last().expect("group is non-empty") + 1;
+                    for &sym in &symbols[group.len()..] {
+                        let feats = inv.feats_of(sym).unwrap_or_default();
+                        actions.push(Action::SegInsert {
+                            at: insert_at,
+                            sym,
+                            feats,
+                            affinity: candidate.affinity,
+                        });
+                    }
+                } else {
+                    actions.extend(
+                        group[symbols.len()..]
+                            .iter()
+                            .copied()
+                            .map(|idx| Action::SegDelete { idx }),
+                    );
+                }
             }
             SeqOut::Subs(fields) => {
                 for &idx in group {
@@ -1204,14 +1385,20 @@ pub fn rewrite_sequence_scoped(
                         start,
                         FeatureBindings::default(),
                         None,
+                        EdgeSide::Any,
                     )?;
+                    let inserts = clause.input.inserts();
                     for matched in matches {
-                        if matched.end == start || matched.groups.len() != clause.output.len() {
+                        // A zero-width match is a no-op unless an empty element
+                        // asked for one, in which case it is the insertion point.
+                        if (matched.end == start && !inserts)
+                            || matched.groups.len() != clause.output.len()
+                        {
                             continue;
                         }
                         let first_target = matched.groups.iter().flatten().copied().min();
                         let last_target = matched.groups.iter().flatten().copied().max();
-                        let Some(bindings) = environment_matches(
+                        let Some((bindings, affinity)) = environment_matches(
                             w,
                             scope,
                             &axis,
@@ -1229,11 +1416,25 @@ pub fn rewrite_sequence_scoped(
                             matched.groups.iter().flatten().copied().collect();
                         claimed.sort_unstable();
                         claimed.dedup();
+                        let mut claimed_points: Vec<usize> = clause
+                            .input
+                            .0
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, term)| matches!(term.kind, SeqTermKind::Empty))
+                            .filter_map(|(index, _)| matched.points.get(index).copied())
+                            .collect();
+                        claimed_points.sort_unstable();
+                        claimed_points.dedup();
                         candidates.push(RewriteCandidate {
+                            input: &clause.input,
+                            affinity,
                             groups: matched.groups,
+                            points: matched.points,
                             bindings,
                             output: &clause.output,
                             claimed,
+                            claimed_points,
                         });
                     }
                 }
@@ -1244,14 +1445,27 @@ pub fn rewrite_sequence_scoped(
     // candidates 已按 expression 順序、再按詞內起點排序。較早 expression 的 claim
     // 會吃掉重疊者；先裁決再 materialize，避免被遮蔽的錯誤 RHS 提前報錯。
     let mut claimed = vec![false; w.skeleton.len()];
+    // One gap takes at most one insertion, so an earlier expression wins there
+    // too. Coordinates run 0..=len, hence the extra slot.
+    let mut claimed_points = vec![false; w.skeleton.len() + 1];
     let mut actions = Vec::new();
     for candidate in candidates {
-        if candidate.claimed.iter().any(|&idx| claimed[idx]) {
+        if candidate.claimed.iter().any(|&idx| claimed[idx])
+            || candidate
+                .claimed_points
+                .iter()
+                .any(|&at| claimed_points.get(at).copied().unwrap_or(true))
+        {
             continue;
         }
         actions.extend(candidate_actions(w, inv, &candidate)?);
         for idx in candidate.claimed {
             claimed[idx] = true;
+        }
+        for at in candidate.claimed_points {
+            if let Some(slot) = claimed_points.get_mut(at) {
+                *slot = true;
+            }
         }
     }
     Ok(actions)

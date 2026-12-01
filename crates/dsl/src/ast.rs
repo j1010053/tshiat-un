@@ -345,6 +345,8 @@ pub struct SpelloutAst {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileAst {
     pub decls: Vec<Decl>,
+    pub deromanizer: Vec<RuleAst>,
     pub rules: Vec<RuleAst>,
+    pub romanizer: Vec<RuleAst>,
     pub spellout: Option<SpelloutAst>,
 }

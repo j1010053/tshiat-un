@@ -44,13 +44,39 @@ tak+ta ka || mi ta
 
 ## 規則中的邊界斷言
 
-| 記號 | 意義 |
-|---|---|
-| `+` | 相鄰 stem domain 的接縫 |
-| `.` | 實際 syllable boundary |
-| `#` | 任一 prosodic word 的左／右邊緣 |
-| `##` | 兩個相鄰 prosodic words 之間的實際接縫 |
-| `||` | 目前 phonological phrase 的左／右邊緣 |
+| 記號 | 類別 | 意義 |
+|---|---|---|
+| `#` | edge | 任一 prosodic word 的左／右邊緣 |
+| `||` | edge | 目前 phonological phrase 的左／右邊緣 |
+| `.` | edge | 實際 syllable boundary |
+| `##` | seam | 兩個相鄰 prosodic words 之間的實際接縫 |
+| `+` | seam | 相鄰 stem domain 的接縫 |
+
+**邊界只能寫在 environment**，不能出現在 `=>` 左側的 target。邊界是零寬的
+位置斷言，它斷言的是「相對於 target 的哪一側」，離開環境就沒有意義；寫在
+target 會編譯錯。
+
+**edge 由所在的側決定端點**：寫在 `_` 左邊指域的左緣，寫在右邊指右緣。
+`_ #` 是詞尾、`# _` 是詞首；`||`、`.` 同理。
+
+**seam 兩側指同一個座標**（接縫本來就只有一個點），差別只在插入時新音段
+歸哪一個域：`_ ##` 歸左詞、`## _` 歸右詞，`+` 同理。
+
+```qy
+final-epenthesis:
+    * => e / _ #        # ap ap -> ape ape
+
+prothesis:
+    * => e / # _        # ap ap -> eap eap
+
+seam-left:
+    stage: phrase
+    * => e / _ ##       # ap ap -> ape ap
+
+seam-right:
+    stage: phrase
+    * => e / ## _       # ap ap -> ap eap
+```
 
 `#` 與 `##` 不同：`#` 也能匹配片語最左、最右的詞緣；`##` 只匹配兩詞之間。例如：
 
@@ -66,7 +92,7 @@ before-next-k:
 
 第一條可套用於每個 word-final `N`；第二條只在後一詞以 `k` 開頭時套用。
 `stage: phrase` 只提供整個片語的可見域；普通的 `N k` 不會因此略過詞縫，
-跨詞序列必須把 `##` 寫進 target 或 environment。
+跨詞匹配必須由規則明寫的 `##` 授權——寫在 environment 裡。
 
 ## Stage barrier 不是語言學邊界
 
