@@ -297,8 +297,34 @@ fn matrix() -> impl Parser<Tok, Vec<String>, Error = Simple<Tok>> + Clone {
         .delimited_by(just(Tok::LBrack), just(Tok::RBrack))
 }
 
+fn int() -> impl Parser<Tok, u32, Error = Simple<Tok>> + Clone {
+    select! { Tok::Int(n) => n }
+}
+
+/// `%1`、`%1<tone, nasal>`。
+fn capture_ref() -> impl Parser<Tok, Element, Error = Simple<Tok>> + Clone {
+    just(Tok::Percent)
+        .ignore_then(int())
+        .then(
+            just(Tok::TierOpen)
+                .ignore_then(ident().separated_by(just(Tok::Comma)).at_least(1))
+                .then_ignore(just(Tok::Gt))
+                .or_not(),
+        )
+        .map(|(id, tiers)| Element::CaptureRef {
+            id,
+            tiers: tiers.unwrap_or_default(),
+        })
+}
+
+/// 緊貼 term 的 `%1`(capture 定義)。
+fn capture_mark() -> impl Parser<Tok, u32, Error = Simple<Tok>> + Clone {
+    just(Tok::CaptureMark).ignore_then(int())
+}
+
 fn element() -> impl Parser<Tok, Element, Error = Simple<Tok>> + Clone {
     choice((
+        capture_ref(),
         matrix().map(Element::Matrix),
         just(Tok::DoubleHash).to(Element::InterWordBoundary),
         just(Tok::Hash).to(Element::Boundary),
@@ -334,22 +360,70 @@ fn repeat() -> impl Parser<Tok, Repeat, Error = Simple<Tok>> + Clone {
 }
 
 fn pattern() -> impl Parser<Tok, Pattern, Error = Simple<Tok>> + Clone {
-    selector()
+    let term = selector()
         .then(repeat().or_not())
-        .map(|(selector, repeat)| PatternTerm {
+        .then(capture_mark().or_not())
+        .map(|((selector, repeat), capture)| PatternTerm {
             selector,
             repeat: repeat.unwrap_or(Repeat::ONE),
-        })
+            captures: capture
+                .map(|id| {
+                    vec![CaptureClose {
+                        id,
+                        terms: 1,
+                        grouped: false,
+                    }]
+                })
+                .unwrap_or_default(),
+        });
+    // `(…)%1`:括號只用來界定 capture 範圍，必須緊接 capture 編號。
+    let group = term
+        .clone()
         .repeated()
         .at_least(1)
-        .map(Pattern)
+        .delimited_by(just(Tok::LParen), just(Tok::RParen))
+        .then(capture_mark())
+        .map(|(mut terms, id)| {
+            let count = terms.len();
+            if let Some(last) = terms.last_mut() {
+                last.captures.push(CaptureClose {
+                    id,
+                    terms: count,
+                    grouped: true,
+                });
+            }
+            terms
+        });
+    group
+        .or(term.map(|term| vec![term]))
+        .repeated()
+        .at_least(1)
+        .map(|items| Pattern(items.into_iter().flatten().collect()))
+        .boxed()
 }
 
 fn pattern_alternatives() -> impl Parser<Tok, PatternAlternatives, Error = Simple<Tok>> + Clone {
+    // `{p, t}%1`:capture 涵蓋每個 alternative 的全部 term。
     pattern()
         .separated_by(just(Tok::Comma))
         .at_least(1)
         .delimited_by(just(Tok::LBrace), just(Tok::RBrace))
+        .then(capture_mark().or_not())
+        .map(|(mut alternatives, capture)| {
+            if let Some(id) = capture {
+                for pattern in &mut alternatives {
+                    let terms = pattern.0.len();
+                    if let Some(last) = pattern.0.last_mut() {
+                        last.captures.push(CaptureClose {
+                            id,
+                            terms,
+                            grouped: true,
+                        });
+                    }
+                }
+            }
+            alternatives
+        })
         .or(pattern().map(|p| vec![p]))
         .map(PatternAlternatives)
 }
@@ -421,6 +495,12 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .then(kw("adjacent-equal"))
         .to(Stmt::MergeAdjacentEqual);
 
+    // A complete statement, so `reparse` can still name a segment symbol.
+    let reparse = kw("reparse")
+        .ignore_then(ident())
+        .then_ignore(end())
+        .map(|level| Stmt::Reparse { level });
+
     let spread = kw("spread")
         .ignore_then(atom())
         .then(ident())
@@ -481,7 +561,7 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .map(|((from, to), env)| Stmt::Rewrite { from, to, env });
 
     choice((
-        stage, insert, dock, fill, merge, spread, shift, dominate, scan_assoc, rewrite,
+        stage, insert, dock, fill, merge, reparse, spread, shift, dominate, scan_assoc, rewrite,
     ))
 }
 
@@ -824,7 +904,10 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
                 inline,
                 open_group,
             } => {
-                if section_rules(&mut file, section).last().is_some_and(|rule| rule.scan.is_some()) {
+                if section_rules(&mut file, section)
+                    .last()
+                    .is_some_and(|rule| rule.scan.is_some())
+                {
                     return Err(ParseError {
                         line: lineno,
                         msg: format!("{kind:?} is not valid inside a Scan block"),
@@ -916,7 +999,10 @@ pub fn parse_lines(lines: &[Vec<Tok>]) -> Result<FileAst, ParseError> {
         .iter()
         .chain(file.rules.iter())
         .chain(file.romanizer.iter());
-    if let Some(rule) = all_rules.into_iter().find(|rule| !rule.body.is_well_formed()) {
+    if let Some(rule) = all_rules
+        .into_iter()
+        .find(|rule| !rule.body.is_well_formed())
+    {
         return Err(ParseError {
             line: lines.len().max(1),
             msg: format!("rule {:?} ends with an empty Then:/Else: block", rule.name),

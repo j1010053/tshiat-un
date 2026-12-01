@@ -62,6 +62,17 @@ pub enum Element {
     SylBoundary,
     /// `*`(刪除;僅改寫輸出側)
     Star,
+    /// `%1` / `%1<tone, nasal>`:capture 引用。
+    CaptureRef { id: u32, tiers: Vec<String> },
+}
+
+/// `X%1` 或 `(…)%1`:capture 收在帶它的 term 上,涵蓋往左 `terms` 個 term。
+/// `grouped` 記錄是否以括號寫成,`[cons]+%1` 這種裸寫在 lowering 報錯。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureClose {
+    pub id: u32,
+    pub terms: usize,
+    pub grouped: bool,
 }
 
 /// selector = element (`&` element)*(序數尾槽步驟 6 才需要)。
@@ -93,6 +104,7 @@ impl Repeat {
 pub struct PatternTerm {
     pub selector: Selector,
     pub repeat: Repeat,
+    pub captures: Vec<CaptureClose>,
 }
 
 /// 一個 pattern alternative；空白分隔的 term 是序列。
@@ -142,6 +154,8 @@ pub enum Stmt {
     },
     /// `merge adjacent-equal`
     MergeAdjacentEqual,
+    /// `reparse mora|syllable`:立即依 Parse 宣告重剖(D23 顯式形)
+    Reparse { level: String },
     /// `spread <值> <方向> [blocked-by <sel>] [within <單位>] [through] [on-conflict <值|stop>]`
     Spread {
         val: String,

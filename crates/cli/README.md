@@ -38,15 +38,17 @@ phonological phrase。規則端的 `#` 是每個詞的邊緣，`##` 是兩詞之
   `{ }` 建立巢狀 grouped block，`Then:`／`Else:` 可尾接 `{`，並可與
   `propagate` 組合。
 - 簡單非 floating、非重音的附加符號；轉換器會產生對應 Symbol variants。
+- capture：Lexurgy `@cons$1`／`( … )$1`／`$1`／`~$1` 轉為 qy `@cons%1`／
+  `( … )%1`／`%1`／`%1`（語法見 tutorial 02）。
 
 目前明確暫緩：
 
 - Deromanizer／Romanizer。
 - Syllables、syllable feature、stress 與 autosegment `Element`。
-- capture（`$1`、`$.1`）、以 `$$` 作結構替換／接詞；環境中的
+- 連音節結構一起複製的 capture（`$.1`）、以 `$$` 作結構替換／接詞；環境中的
   同一實體行、沒有 repeater 的裸 `$$` 已可轉為 qy `##`，轉換器並會為該
   rule block 加上 `stage: phrase`。
-- Lexurgy 來源的括號 group 自動轉換（`.qy` 引擎本身已支援 `{ }` grouped block）、
+- capture 以外的 Lexurgy 括號 group 自動轉換（`.qy` 引擎本身已支援 `{ }` grouped block）、
   數值量詞範圍、`ltr`／`rtl` 與 floating／`first` 等進階附加符號。
 - 會增加音段數的 literal replacement（例如 `a => bc`）；CLI 目前會拒絕，
   不會以單一 opaque symbol 近似。
@@ -93,6 +95,8 @@ Spell-out:
   選第一支。trace 仍維持每條 named rule 一筆。
 - 浮游自體段合法且有原位記憶;錨點被刪 → 調浮游(stability)。
 - 空莫拉是可修復的暫態(補償性延長);spell-out 是純函數,雙莫拉 → `ː`。
+- lazy reparse:音段變動只標記過期,下一條讀韻律結構的規則比對前才依 `Parse`
+  重剖;`dominate`/`release` 看舊結構;`reparse syllable` 可顯式重剖(tutorial 03)。
 
 ## 驗證
 

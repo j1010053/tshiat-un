@@ -55,7 +55,7 @@ fn lower_span_to_segments(word: &Word, lower: Level, span: Span) -> Option<(u32,
     result
 }
 
-fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
+pub(crate) fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
     match anchor.level {
         Level::Segment => ((anchor.index as usize) < word.skeleton.len())
             .then_some((anchor.index, anchor.index + 1)),
@@ -87,7 +87,7 @@ fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
     }
 }
 
-fn origin_morphs_for_anchor(word: &Word, anchor: AnchorRef) -> smallvec::SmallVec<[usize; 2]> {
+pub(crate) fn origin_morphs_for_anchor(word: &Word, anchor: AnchorRef) -> smallvec::SmallVec<[usize; 2]> {
     let Some((lo, hi)) = anchor_segment_span(word, anchor) else {
         return smallvec::SmallVec::new();
     };
@@ -462,7 +462,7 @@ fn apply_seg_inserts(
 }
 
 /// 上層(音步/韻詞)Span 依下層新舊映射重編:端點取存活下層節點的新索引範圍。
-fn remap_upper_layer(spans: &mut [crate::repr::prosody::Span], lower_map: &[Option<u32>]) {
+pub(crate) fn remap_upper_layer(spans: &mut [crate::repr::prosody::Span], lower_map: &[Option<u32>]) {
     for s in spans.iter_mut() {
         // [lo,hi) 內存活者的新索引 min/max
         let mut new_lo = None;
