@@ -117,7 +117,7 @@ fn converts_line_comments_without_touching_comment_contents() {
 fn defers_capture_multiword_escape_and_then_else_as_whole_rule_blocks() {
     let source = concat!(
         "capture-rule:\n",
-        "    a => $1\n",
+        "    a => $.1\n",
         "    Then:\n",
         "        b => c\n",
         "plain:\n",
@@ -136,7 +136,7 @@ fn defers_capture_multiword_escape_and_then_else_as_whole_rule_blocks() {
         .all(|diagnostic| diagnostic.kind == DeferredKind::UnsupportedSyntax));
     assert!(converted.output.contains("plain:\n    a => b\n"));
     assert!(!converted.output.contains("\n    Then:\n"));
-    assert!(!converted.output.contains("    a => $1\n"));
+    assert!(!converted.output.contains("    a => $.1\n"));
     assert!(!converted.output.contains("    a $$ b => c\n"));
 }
 
@@ -217,16 +217,26 @@ fn expands_simple_segmental_diacritics_but_defers_stress_diacritics() {
         "Symbol a [vowel]\n",
         "aspirate:\n",
         "    p => [aspir]\n",
+        "mark-stress:\n",
+        "    a => ˈa\n",
     );
     let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
 
     assert!(converted.output.contains("Symbol pʰ [stop aspir]"));
     assert!(!converted.output.contains("Symbol ˈp"));
-    assert_eq!(converted.diagnostics.len(), 2);
-    assert!(converted
+
+    // The stress diacritic defers, and so does the rule that spells its mark:
+    // `ˈa` would otherwise convert to an opaque symbol carrying no stress at
+    // all. The ordinary `Feature Stress` declaration is *not* affected — qy
+    // models it as a plain segment feature, exactly as Lexurgy does here.
+    let kinds: Vec<_> = converted
         .diagnostics
         .iter()
-        .all(|diagnostic| diagnostic.kind == DeferredKind::Stress));
+        .map(|diagnostic| diagnostic.kind)
+        .collect();
+    assert_eq!(kinds, vec![DeferredKind::Stress, DeferredKind::Stress]);
+    assert!(converted.output.contains("Feature Stress(*unstr, str)"));
+    assert!(!converted.output.contains("    a => ˈa\n"));
 
     let program = compile(&converted.output).expect("expanded diacritic output should compile");
     let word = build_word(&program, "pa").unwrap();
@@ -243,7 +253,7 @@ fn expands_simple_segmental_diacritics_but_defers_stress_diacritics() {
 }
 
 #[test]
-fn comments_out_full_deferred_blocks_and_keeps_following_rules_live() {
+fn passes_through_deromanizer_and_romanizer_blocks() {
     let source = concat!(
         "Deromanizer:\n",
         "    c => x\n",
@@ -255,12 +265,15 @@ fn comments_out_full_deferred_blocks_and_keeps_following_rules_live() {
     );
     let converted = convert_lsc(source, ConversionOptions::default()).unwrap();
 
-    assert!(converted
-        .output
-        .contains("/* lexurgy-deferred romanization at 1:1 | Deromanizer: */\n"));
-    assert!(converted
-        .output
-        .contains("/* lexurgy-deferred |     c => x */\n"));
+    assert!(
+        converted.output.contains("Deromanizer:\n"),
+        "Deromanizer header should pass through: {:?}",
+        converted.output
+    );
+    assert!(
+        converted.output.contains("    c => x\n"),
+        "Deromanizer body should pass through"
+    );
     assert!(converted
         .output
         .contains("ordinary-rule:\n    x => h / # _ #\n"));
@@ -268,21 +281,13 @@ fn comments_out_full_deferred_blocks_and_keeps_following_rules_live() {
         .output
         .contains("/* lexurgy-deferred diacritic at 7:1 | Diacritic ʼ [eject] */"));
 
-    assert_eq!(converted.diagnostics.len(), 2);
-    assert_eq!(converted.diagnostics[0].kind, DeferredKind::Romanization);
-    assert_eq!(
-        converted.diagnostics[0].severity,
-        DiagnosticSeverity::Warning
-    );
-    assert_eq!(converted.diagnostics[0].span.start.line, 1);
-    assert_eq!(converted.diagnostics[0].span.start.column, 1);
-    assert_eq!(converted.diagnostics[0].span.end.line, 3);
-    assert_eq!(converted.diagnostics[1].kind, DeferredKind::Diacritic);
-    assert_eq!(converted.warnings().count(), 2);
+    assert_eq!(converted.diagnostics.len(), 1);
+    assert_eq!(converted.diagnostics[0].kind, DeferredKind::Diacritic);
+    assert_eq!(converted.warnings().count(), 1);
 }
 
 #[test]
-fn defers_syllables_and_stress_declarations_and_rules_explicitly() {
+fn defers_syllables_but_keeps_ordinary_stress_features_live() {
     let source = concat!(
         "Syllables:\n",
         "    [cons]* [vowel] [cons]*\n",
@@ -300,22 +305,21 @@ fn defers_syllables_and_stress_declarations_and_rules_explicitly() {
         .map(|diagnostic| diagnostic.kind)
         .collect();
 
-    assert_eq!(
-        kinds,
-        vec![
-            DeferredKind::Syllables,
-            DeferredKind::Stress,
-            DeferredKind::Stress,
-            DeferredKind::Stress,
-        ]
-    );
+    // A feature named "stress" is still just a feature. Nothing here is
+    // suprasegmental, so only the syllabifier defers.
+    assert_eq!(kinds, vec![DeferredKind::Syllables]);
     assert!(converted.output.contains("plain:\n    p => b\n"));
-    assert!(!converted.output.contains("    [] => [str] / #"));
+    assert!(converted.output.contains("Feature Stress(*unstr, str)"));
+    assert!(converted.output.contains("Symbol a [vowel unstr]"));
+    assert!(converted
+        .output
+        .contains("    [] => [str] / # _ [unstr]+ #"));
 }
 
 #[test]
 fn strict_options_report_original_utf8_byte_span_line_and_column() {
-    let source = "Symbol ü [vowel]\n  Feature Stress(*unstr, str)\nRomanizer:\n  ü => u\n";
+    let source =
+        "Symbol ü [vowel]\n  Diacritic ˈ (before) [str]\nRomanizer-mid:\n  ü => u\n";
     let error = convert_lsc(source, ConversionOptions::strict()).unwrap_err();
 
     assert_eq!(error.diagnostics.len(), 2);
@@ -324,13 +328,10 @@ fn strict_options_report_original_utf8_byte_span_line_and_column() {
     assert_eq!(stress.kind, DeferredKind::Stress);
     assert_eq!(stress.span.start.line, 2);
     assert_eq!(stress.span.start.column, 3);
-    assert_eq!(
-        stress.span.start.offset,
-        source.find("Feature Stress").unwrap()
-    );
+    assert_eq!(stress.span.start.offset, source.find("Diacritic").unwrap());
     assert_eq!(
         &source[stress.span.start.offset..stress.span.end.offset],
-        "Feature Stress(*unstr, str)"
+        "Diacritic ˈ (before) [str]"
     );
 
     let romanizer = &error.diagnostics[1];

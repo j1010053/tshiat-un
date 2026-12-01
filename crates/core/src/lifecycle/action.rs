@@ -7,15 +7,26 @@
 //! 具名動詞(spread/dock/fill/merge/parse…)不新增 variant,而是產生**六原語**的序列
 //! (基礎先行,M0 §1.1 原則 2);理論宏更只是資料表。六原語清單凍結(I9)。
 //!
-//! `SegRewrite` **不是**第七個原語(I12):它是音段層 rewrite 規則(`A => B / C _ D`,
-//! 語法貼合 Lexurgy)的專屬通道——不供具名動詞組合,僅由音段規則匹配產生,
-//! 走同一 commit 管線(執行語意 §1 對所有規則一體適用)。骨架長度不變;
-//! 音段增/刪與其跨層連鎖留步驟 5(I10)。
+//! `SegRewrite`/`SegDelete`/`SegInsert` **不是**第七、八、九個原語(I12):三者是音段層
+//! rewrite 規則(`A => B / C _ D`、`A => *`、`* => B / C _ D`,語法貼合 Lexurgy)的
+//! 專屬通道——不供具名動詞組合,僅由音段規則匹配產生,走同一 commit 管線
+//! (執行語意 §1 對所有規則一體適用)。`SegRewrite` 骨架長度不變;
+//! `SegDelete`/`SegInsert` 改變長度,其跨層連鎖(I13)由 commit 收尾統一重編。
 
 use crate::repr::feature::FeatBits;
 use crate::repr::intern::{SymId, ValId};
 use crate::repr::melody::Links;
 use crate::repr::prosody::{AnchorRef, Level};
+
+/// 插入音段的域歸屬(見 `Action::SegInsert`)。域邊界是**單一座標**,座標本身
+/// 分不出「某域的結尾」與「下一域的開頭」;由環境裡的邊界斷言指出:
+/// `_ #` 說「我在某域的右緣」→ 該域在左(`Left`);`# _` 說「我在某域的左緣」
+/// → 該域在右(`Right`)。無邊界斷言時鄰段同域,取預設 `Left`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertAffinity {
+    Left,
+    Right,
+}
 
 /// 六原語 + 音段規則通道(I12)。前四者操作旋律 tier(`Autoseg`),
 /// dominate/release 操作韻律結構(`Span`),`SegRewrite` 替換骨架音段。
@@ -81,6 +92,17 @@ pub enum Action {
     /// 刪除骨架第 `idx` 個音段,觸發跨層連鎖重編(I13):Span 平移、無核心音節清理、
     /// 旋律 links 重映射、on-anchor-loss float(D14)、stale 標記。commit 最後套用。
     SegDelete { idx: usize },
+    /// 在骨架第 `at` 個音段**之前**插入一個新音段(`at == len` = 追加詞尾);
+    /// 由 Lexurgy 式空元素改寫(`* => e / _ #`)產生。索引指前狀態(I1),
+    /// 同批多筆依 Action 序落位。跨層連鎖與 `SegDelete` 對稱(I13):
+    /// 型態括號吸收(左靠齊)、韻律 Span 只吸收內部插入、旋律 links 重映射、stale 標記。
+    SegInsert {
+        at: usize,
+        sym: SymId,
+        feats: FeatBits,
+        /// 接縫處歸左詞還是右詞(型態括號吸收用)。
+        affinity: InsertAffinity,
+    },
 }
 
 impl Action {
@@ -94,7 +116,8 @@ impl Action {
             Action::Dominate { .. }
             | Action::Release { .. }
             | Action::SegRewrite { .. }
-            | Action::SegDelete { .. } => None,
+            | Action::SegDelete { .. }
+            | Action::SegInsert { .. } => None,
         }
     }
 
@@ -110,6 +133,9 @@ impl Action {
 
     /// 是否為音段規則通道(I12/I13)。
     pub fn is_segmental(&self) -> bool {
-        matches!(self, Action::SegRewrite { .. } | Action::SegDelete { .. })
+        matches!(
+            self,
+            Action::SegRewrite { .. } | Action::SegDelete { .. } | Action::SegInsert { .. }
+        )
     }
 }

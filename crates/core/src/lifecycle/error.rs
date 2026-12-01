@@ -60,11 +60,29 @@ pub enum EngineError {
     NoSymbolForBundle { idx: usize },
 
     /// `propagate` 規則回到已見過的狀態，代表不會收斂。
-    #[error("propagating rule {rule:?} entered a cycle after {steps} step(s)")]
-    PropagationCycle { rule: String, steps: usize },
+    /// `trail` 為觸發時的最後幾版詞形——發散的形狀通常只能從軌跡看出來。
+    #[error(
+        "propagating rule {rule:?} entered a cycle after {steps} step(s); \
+         the last few versions of the word were {}",
+        trail.join(" -> ")
+    )]
+    PropagationCycle {
+        rule: String,
+        steps: usize,
+        trail: Vec<String>,
+    },
 
-    #[error("propagating rule {rule:?} exceeded the {limit}-iteration safety limit")]
-    PropagationLimit { rule: String, limit: usize },
+    /// `propagate` 規則單調成長,永不重複狀態,故循環偵測抓不到;由次數上限攔下。
+    #[error(
+        "propagating rule {rule:?} exceeded the {limit}-iteration safety limit; \
+         the last few versions of the word were {}",
+        trail.join(" -> ")
+    )]
+    PropagationLimit {
+        rule: String,
+        limit: usize,
+        trail: Vec<String>,
+    },
 
     #[error("sequence matcher exceeded its {limit}-state safety budget")]
     MatchStateLimit { limit: usize },
@@ -72,14 +90,17 @@ pub enum EngineError {
     #[error("feature variable used on output was never bound at segment {idx}")]
     UnboundFeatureVariable { idx: usize },
 
-    #[error(
-        "segmental replacement at segment {idx} would expand {matched} matched segment(s) to {output}"
-    )]
-    SegmentalExpansionUnsupported {
-        idx: usize,
-        matched: usize,
-        output: usize,
-    },
+    /// 空元素(`*`)配上特徵矩陣輸出:沒有音段可供改特徵。
+    #[error("an empty element cannot carry a feature substitution")]
+    EmptyElementSubstitution,
+
+    /// 輸出引用了這次匹配沒有綁定的 capture;lowering 應已拒絕。
+    #[error("capture %{id} used on output was never bound")]
+    UnboundCapture { id: u16 },
+
+    /// `%n(tier)` 在輸出端複製自主音段尚未實作;lowering 應已拒絕。
+    #[error("copying tier autosegments with capture %{id} is not supported yet")]
+    CaptureTierCopyUnsupported { id: u16 },
 
     /// spell-out 多承載錨點無 contour 對應(D27)。
     #[error("multi-bearing anchor at segment {at} on tier {tier:?} has no contour mapping")]

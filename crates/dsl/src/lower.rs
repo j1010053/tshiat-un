@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use tshiatun_core::lifecycle::reparse::ParseSpec;
 use tshiatun_core::repr::feature::FeatBits;
 use tshiatun_core::repr::intern::{SymId, ValId};
 use tshiatun_core::repr::melody::MelodyTier;
@@ -15,9 +16,9 @@ use tshiatun_core::scan::{Enumerate, ScanDir, TickSel};
 use tshiatun_core::spellout::{FloatingPolicy, SpelloutSpec};
 use tshiatun_core::strategy::{Pick, Strategy, TieBreak};
 use tshiatun_core::verbs::{
-    Domain, FeatureVariable, FieldValue, InsertProbe, OnConflict, SegPos, SegPredicate, SegRepeat,
-    SeqEnv, SeqEnvBranch, SeqOut, SeqPattern, SeqRewriteClause, SeqRewriteExpression, SeqTerm,
-    SeqTermKind, Ward,
+    CaptureRef, CaptureSpan, Domain, FeatureVariable, FieldValue, InsertProbe, OnConflict, SegPos,
+    SegPredicate, SegRepeat, SeqEnv, SeqEnvBranch, SeqOut, SeqPattern, SeqRewriteClause,
+    SeqRewriteExpression, SeqTerm, SeqTermKind, Ward,
 };
 
 use crate::ast::*;
@@ -53,6 +54,8 @@ pub enum LoweredStmt {
     MergeAdjacentEqual {
         tier: SymId,
     },
+    /// Rebuild moras and syllables now, stale or not (D23).
+    Reparse,
     Spread {
         tier: SymId,
         val: ValId,
@@ -109,7 +112,9 @@ pub struct Program {
     pub env: Env,
     /// 每個 Melody 宣告一個模板;造詞時 clone 進 `Word::melodies`。
     pub tiers: Vec<MelodyTier>,
+    pub deromanizer: Vec<LoweredRule>,
     pub rules: Vec<LoweredRule>,
+    pub romanizer: Vec<LoweredRule>,
     /// 類別(如 `vowel`,暫定音節化會用)。
     pub classes: HashMap<String, Vec<SymId>>,
     /// Spell-out 宣告(C10);None = 檔內未宣告(CLI 不拼讀)。
@@ -130,6 +135,22 @@ pub struct ParseCfg {
 }
 
 impl Program {
+    /// The `Parse` declarations as core data; without `Parse mora`/`syllable`
+    /// the nucleus falls back to the `vowel` class.
+    pub fn parse_spec(&self) -> ParseSpec {
+        let config = self.parse_cfg.clone().unwrap_or_default();
+        let nucleus = if config.nucleus.is_empty() {
+            self.classes.get("vowel").cloned().unwrap_or_default()
+        } else {
+            config.nucleus
+        };
+        ParseSpec {
+            nucleus,
+            onset: config.onset,
+            wbp_coda: config.wbp_coda,
+        }
+    }
+
     /// 依名稱找 tier 的 SymId(測試/CLI 便利)。
     pub fn tier_named(&self, name: &str) -> Option<SymId> {
         self.tiers
@@ -151,6 +172,10 @@ pub enum LowerError {
     InvalidTierEdit { rule: String, what: String },
     #[error("rule {rule:?}: {what} is not supported in M0 step 4")]
     Unsupported { rule: String, what: String },
+    /// 規則本身寫錯(而非功能未實作),故不套「尚未支援」的外層句。
+    /// 對齊 Lexurgy:長度不符丟 `InvalidTransformation`,不是 unsupported。
+    #[error("rule {rule:?}: {what}")]
+    InvalidRewrite { rule: String, what: String },
     #[error("feature space exhausted while declaring {0:?}")]
     FeatureSpace(String),
     #[error("invalid stage {0:?} (expected stem|word|phrase)")]
@@ -330,20 +355,75 @@ fn lower_predicate(
     Ok(pred)
 }
 
+fn capture_id(id: u32, rule: &str) -> Result<u16, LowerError> {
+    u16::try_from(id).map_err(|_| LowerError::InvalidRewrite {
+        rule: rule.to_owned(),
+        what: format!("capture number %{id} is too large"),
+    })
+}
+
+fn lower_capture_ref(
+    env: &Env,
+    melody: &[MelodyTier],
+    id: u32,
+    tiers: &[String],
+    rule: &str,
+) -> Result<CaptureRef, LowerError> {
+    let tiers = tiers
+        .iter()
+        .map(|name| {
+            melody
+                .iter()
+                .map(|tier| tier.name)
+                .find(|&tier| env.syms.resolve(tier) == Some(name.as_str()))
+                .ok_or_else(|| LowerError::UnknownName(name.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CaptureRef {
+        id: capture_id(id, rule)?,
+        tiers,
+    })
+}
+
 fn lower_seq_pattern(
     env: &Env,
+    melody: &[MelodyTier],
     names: &FeatNames,
     classes: &HashMap<String, Vec<SymId>>,
     pattern: &Pattern,
     rule: &str,
 ) -> Result<SeqPattern, LowerError> {
+    let invalid = |what: String| LowerError::InvalidRewrite {
+        rule: rule.to_owned(),
+        what,
+    };
     let mut result = Vec::new();
     for term in &pattern.0 {
         let repeat = SegRepeat {
             min: term.repeat.min,
             max: term.repeat.max,
         };
+        if term.selector.0.len() > 1
+            && term
+                .selector
+                .0
+                .iter()
+                .any(|element| matches!(element, Element::CaptureRef { .. }))
+        {
+            return Err(invalid(
+                "a capture reference cannot be combined with `&`".to_owned(),
+            ));
+        }
         let kind = match term.selector.0.as_slice() {
+            [Element::CaptureRef { id, tiers }] => {
+                if term.repeat != Repeat::ONE {
+                    return Err(invalid(format!("a repeater cannot apply to capture %{id}")));
+                }
+                SeqTermKind::Capture(lower_capture_ref(env, melody, *id, tiers, rule)?)
+            }
+            // `*` on the matcher side is Lexurgy's empty element: the gap an
+            // insertion fills. On the emitter side the same glyph deletes.
+            [Element::Star] => SeqTermKind::Empty,
             [Element::Boundary] => SeqTermKind::Boundary,
             [Element::InterWordBoundary] => SeqTermKind::InterWordBoundary,
             [Element::StemBoundary] => SeqTermKind::StemBoundary,
@@ -366,25 +446,176 @@ fn lower_seq_pattern(
             }
             _ => SeqTermKind::Segment(lower_predicate(env, names, classes, &term.selector, rule)?),
         };
-        if !matches!(kind, SeqTermKind::Segment(_) | SeqTermKind::Literal(_))
-            && repeat
-                != (SegRepeat {
-                    min: 1,
-                    max: Some(1),
-                })
+        if !matches!(
+            kind,
+            SeqTermKind::Segment(_) | SeqTermKind::Literal(_) | SeqTermKind::Capture(_)
+        ) && repeat
+            != (SegRepeat {
+                min: 1,
+                max: Some(1),
+            })
         {
             return Err(LowerError::Unsupported {
                 rule: rule.to_owned(),
                 what: "repeated zero-width boundary".to_owned(),
             });
         }
-        result.push(SeqTerm { kind, repeat });
+        let mut captures = Vec::new();
+        for close in &term.captures {
+            if !close.grouped {
+                if term.repeat != Repeat::ONE {
+                    return Err(invalid(format!(
+                        "capture %{0} on a repeated element needs parentheses: \
+                         write `(…)%{0}` around the repeated element",
+                        close.id
+                    )));
+                }
+                if !matches!(kind, SeqTermKind::Segment(_) | SeqTermKind::Literal(_)) {
+                    return Err(invalid(format!(
+                        "capture %{} must follow a segment, class, matrix or group",
+                        close.id
+                    )));
+                }
+            }
+            captures.push(CaptureSpan {
+                id: capture_id(close.id, rule)?,
+                terms: close.terms,
+            });
+        }
+        result.push(SeqTerm {
+            kind,
+            repeat,
+            captures,
+        });
     }
     Ok(SeqPattern(result))
 }
 
+fn capture_definitions(pattern: &SeqPattern) -> Vec<u16> {
+    pattern
+        .0
+        .iter()
+        .flat_map(|term| term.captures.iter().map(|span| span.id))
+        .collect()
+}
+
+fn capture_references(pattern: &SeqPattern) -> Vec<u16> {
+    pattern
+        .0
+        .iter()
+        .filter_map(|term| match &term.kind {
+            SeqTermKind::Capture(reference) => Some(reference.id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn branch_patterns(branch: &SeqEnvBranch) -> impl Iterator<Item = &SeqPattern> {
+    branch.pre.iter().chain(branch.post.iter())
+}
+
+/// Capture rules for one expanded clause: each capture is defined once, and
+/// every reference has a definition that is matched whenever it is used —
+/// in the input or in every positive environment branch.
+fn check_captures(
+    input: &SeqPattern,
+    output: &[SeqOut],
+    env: &SeqEnv,
+    rule: &str,
+) -> Result<(), LowerError> {
+    let invalid = |what: String| LowerError::InvalidRewrite {
+        rule: rule.to_owned(),
+        what,
+    };
+    let defined_once = |defs: &[u16]| -> Result<(), LowerError> {
+        for (index, id) in defs.iter().enumerate() {
+            if defs[..index].contains(id) {
+                return Err(invalid(format!(
+                    "capture %{id} is defined more than once; \
+                     use `%{id}` to require the same content again"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let input_defs = capture_definitions(input);
+    defined_once(&input_defs)?;
+    let branch_defs = |branch: &SeqEnvBranch| -> Vec<u16> {
+        let mut defs = input_defs.clone();
+        defs.extend(branch_patterns(branch).flat_map(capture_definitions));
+        defs
+    };
+    let output_refs: Vec<u16> = output
+        .iter()
+        .filter_map(|out| match out {
+            SeqOut::Capture(reference) => Some(reference.id),
+            _ => None,
+        })
+        .collect();
+    let mut used = capture_references(input);
+    used.extend(&output_refs);
+    let undefined = |id: u16| {
+        invalid(format!(
+            "capture %{id} is used but not defined in every alternative or \
+             environment branch that can match"
+        ))
+    };
+
+    let positive_defs: Vec<Vec<u16>> = env.positive.iter().map(branch_defs).collect();
+    if env.positive.is_empty() {
+        if let Some(&id) = used.iter().find(|id| !input_defs.contains(id)) {
+            return Err(undefined(id));
+        }
+    }
+    for (branch, defs) in env.positive.iter().zip(&positive_defs) {
+        defined_once(defs)?;
+        let refs = used
+            .iter()
+            .copied()
+            .chain(branch_patterns(branch).flat_map(capture_references));
+        for id in refs {
+            if !defs.contains(&id) {
+                return Err(undefined(id));
+            }
+        }
+    }
+    // A negative branch is tried after some positive branch matched, so it may
+    // rely only on captures every positive branch (or the input) defines.
+    let always: Vec<u16> = match positive_defs.split_first() {
+        None => input_defs.clone(),
+        Some((first, rest)) => first
+            .iter()
+            .copied()
+            .filter(|id| rest.iter().all(|defs| defs.contains(id)))
+            .collect(),
+    };
+    for branch in &env.negative {
+        let mut defs = always.clone();
+        let own: Vec<u16> = branch_patterns(branch)
+            .flat_map(capture_definitions)
+            .collect();
+        for id in &own {
+            if defs.contains(id) {
+                return Err(invalid(format!(
+                    "capture %{id} is defined more than once; \
+                     use `%{id}` to require the same content again"
+                )));
+            }
+        }
+        defs.extend(own);
+        defined_once(&defs)?;
+        for id in branch_patterns(branch).flat_map(capture_references) {
+            if !defs.contains(&id) {
+                return Err(undefined(id));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn lower_seq_output(
     env: &Env,
+    melody: &[MelodyTier],
     names: &FeatNames,
     pattern: &Pattern,
     rule: &str,
@@ -397,8 +628,27 @@ fn lower_seq_output(
                 what: "repeater on rewrite output".to_owned(),
             });
         }
+        if let Some(close) = term.captures.first() {
+            return Err(LowerError::InvalidRewrite {
+                rule: rule.to_owned(),
+                what: format!(
+                    "capture %{} is defined on the output; define it in the input \
+                     or environment",
+                    close.id
+                ),
+            });
+        }
         let out = match term.selector.0.as_slice() {
             [Element::Star] => SeqOut::Delete,
+            [Element::CaptureRef { id, tiers }] => {
+                if !tiers.is_empty() {
+                    return Err(LowerError::Unsupported {
+                        rule: rule.to_owned(),
+                        what: format!("copying tiers with `%{id}<…>` on rewrite output"),
+                    });
+                }
+                SeqOut::Capture(lower_capture_ref(env, melody, *id, tiers, rule)?)
+            }
             [Element::Named(name)] => match literal_sequence(env, name) {
                 Some(symbols) if symbols.len() == 1 => SeqOut::Symbol(symbols[0]),
                 Some(symbols) => SeqOut::Symbols(symbols),
@@ -443,43 +693,9 @@ fn lower_seq_output(
     Ok(result)
 }
 
-fn validate_literal_output_capacity(
-    input: &SeqPattern,
-    output: &[SeqOut],
-    rule: &str,
-) -> Result<(), LowerError> {
-    for (term, out) in input.0.iter().zip(output) {
-        let emitted = match out {
-            SeqOut::Symbol(_) => 1,
-            SeqOut::Symbols(symbols) => symbols.len(),
-            SeqOut::Subs(_) | SeqOut::Delete => continue,
-        };
-        let width = match &term.kind {
-            SeqTermKind::Segment(_) => 1,
-            SeqTermKind::Literal(symbols) => symbols.len(),
-            SeqTermKind::Boundary
-            | SeqTermKind::InterWordBoundary
-            | SeqTermKind::StemBoundary
-            | SeqTermKind::PhraseBoundary
-            | SeqTermKind::SylBoundary => 0,
-        };
-        // A zero-occurrence optional match emits nothing. For every nonempty match,
-        // at least max(min, 1) repetitions are present.
-        let available = width.saturating_mul(term.repeat.min.max(1));
-        if emitted > available {
-            return Err(LowerError::Unsupported {
-                rule: rule.to_owned(),
-                what: format!(
-                    "literal output expansion from at least {available} to {emitted} segments"
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn lower_env_branch(
     env: &Env,
+    melody: &[MelodyTier],
     names: &FeatNames,
     classes: &HashMap<String, Vec<SymId>>,
     branch: &EnvBranch,
@@ -505,24 +721,26 @@ fn lower_env_branch(
         pre: branch
             .pre
             .as_ref()
-            .map(|p| lower_seq_pattern(env, names, classes, p, rule))
+            .map(|p| lower_seq_pattern(env, melody, names, classes, p, rule))
             .transpose()?,
         post: branch
             .post
             .as_ref()
-            .map(|p| lower_seq_pattern(env, names, classes, p, rule))
+            .map(|p| lower_seq_pattern(env, melody, names, classes, p, rule))
             .transpose()?,
     })
 }
 
 fn lower_seq_env(
     env: &Env,
+    melody: &[MelodyTier],
     names: &FeatNames,
     classes: &HashMap<String, Vec<SymId>>,
     source: Option<&RuleEnv>,
     rule: &str,
 ) -> Result<SeqEnv, LowerError> {
-    let lower_branch = |branch: &EnvBranch| lower_env_branch(env, names, classes, branch, rule);
+    let lower_branch =
+        |branch: &EnvBranch| lower_env_branch(env, melody, names, classes, branch, rule);
     match source {
         None => Ok(SeqEnv::default()),
         Some(source) => Ok(SeqEnv {
@@ -712,7 +930,8 @@ fn lower_tier_context(
                 ))
             })
             .transpose()?;
-        let segments = lower_env_branch(env, names, classes, &EnvBranch { pre, post }, rule)?;
+        let segments =
+            lower_env_branch(env, tiers, names, classes, &EnvBranch { pre, post }, rule)?;
         Ok(TierContextBranch {
             segments,
             before,
@@ -898,7 +1117,13 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
         }
     }
     let mut opaque_literals = Vec::new();
-    for rule in file.rules.iter().filter(|rule| rule.scan.is_none()) {
+    let all_segmental_rules = file
+        .deromanizer
+        .iter()
+        .chain(file.rules.iter())
+        .chain(file.romanizer.iter())
+        .filter(|rule| rule.scan.is_none());
+    for rule in all_segmental_rules {
         for statement in rule.body.statements() {
             if let Stmt::TierEdit {
                 env: Some(environment),
@@ -986,8 +1211,32 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     };
 
     // ── 規則 ──
+    let mut deromanizer_rules = Vec::new();
     let mut rules = Vec::new();
-    for r in &file.rules {
+    let mut romanizer_rules = Vec::new();
+
+    #[derive(Clone, Copy)]
+    enum RuleSection {
+        Deromanizer,
+        Main,
+        Romanizer,
+    }
+    let sections = file
+        .deromanizer
+        .iter()
+        .map(|r| (RuleSection::Deromanizer, r))
+        .chain(file.rules.iter().map(|r| (RuleSection::Main, r)))
+        .chain(file.romanizer.iter().map(|r| (RuleSection::Romanizer, r)));
+    macro_rules! push_rule {
+        ($section:expr, $rule:expr) => {
+            match $section {
+                RuleSection::Deromanizer => deromanizer_rules.push($rule),
+                RuleSection::Main => rules.push($rule),
+                RuleSection::Romanizer => romanizer_rules.push($rule),
+            }
+        };
+    }
+    for (rule_section, r) in sections {
         let unsupported = |what: &str| LowerError::Unsupported {
             rule: r.name.clone(),
             what: what.to_owned(),
@@ -1100,12 +1349,15 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                     }
                     other => return Err(unsupported(&format!("in Scan block: {other:?}"))),
                 };
-                rules.push(LoweredRule {
-                    name: format!("{}#{}", r.name, k + 1),
-                    stage: Stage::default(),
-                    propagate: false,
-                    body: RuleBlock::first(vec![lowered]),
-                });
+                push_rule!(
+                    rule_section,
+                    LoweredRule {
+                        name: format!("{}#{}", r.name, k + 1),
+                        stage: Stage::default(),
+                        propagate: false,
+                        body: RuleBlock::first(vec![lowered]),
+                    }
+                );
             }
             continue;
         }
@@ -1284,6 +1536,15 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                         }
                         stmts.push(LoweredStmt::MergeAdjacentEqual { tier: t });
                     }
+                    Stmt::Reparse { level } => {
+                        // Moras and syllables are parsed together (weight by
+                        // position reads the syllable), so either level
+                        // rebuilds both.
+                        if !matches!(level.as_str(), "mora" | "syllable") {
+                            return Err(unsupported(&format!("reparse {level}")));
+                        }
+                        stmts.push(LoweredStmt::Reparse);
+                    }
                     Stmt::Spread {
                         val,
                         ward,
@@ -1398,13 +1659,51 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                         } else {
                             return Err(unsupported("mismatched rewrite alternative counts"));
                         };
-                        let seq_env = lower_seq_env(&env, &names, &classes, e.as_ref(), &r.name)?;
+                        let seq_env =
+                            lower_seq_env(&env, &tiers, &names, &classes, e.as_ref(), &r.name)?;
                         let mut alternatives = Vec::new();
                         for (input, output) in pairs {
-                            let input = lower_seq_pattern(&env, &names, &classes, input, &r.name)?;
-                            let output = lower_seq_output(&env, &names, output, &r.name)?;
+                            let input =
+                                lower_seq_pattern(&env, &tiers, &names, &classes, input, &r.name)?;
+                            // Boundaries assert something about a position, so
+                            // they only mean anything relative to the target —
+                            // i.e. in the environment, where the side they sit
+                            // on picks the domain end they refer to.
+                            if let Some(name) =
+                                input.0.iter().find_map(|term| term.kind.boundary_name())
+                            {
+                                return Err(LowerError::Unsupported {
+                                    rule: r.name.clone(),
+                                    what: format!(
+                                        "boundary {name} in rewrite input \
+                                         (write it in the environment)"
+                                    ),
+                                });
+                            }
+                            let output = lower_seq_output(&env, &tiers, &names, output, &r.name)?;
                             if input.0.len() != output.len() {
-                                return Err(unsupported("mismatched rewrite sequence lengths"));
+                                let has_empty =
+                                    input.0.iter().any(|t| matches!(t.kind, SeqTermKind::Empty));
+                                let what = if has_empty && output.len() > input.0.len() {
+                                    format!(
+                                        "input has {} element(s) but output has {}; \
+                                         to insert multiple segments, write them as one \
+                                         token (e.g. `* => er`, not `* => e r`)",
+                                        input.0.len(),
+                                        output.len(),
+                                    )
+                                } else {
+                                    format!(
+                                        "input has {} element(s) but output has {} \
+                                         — both sides of `=>` must have equal length",
+                                        input.0.len(),
+                                        output.len(),
+                                    )
+                                };
+                                return Err(LowerError::InvalidRewrite {
+                                    rule: r.name.clone(),
+                                    what,
+                                });
                             }
                             if rule_filter.is_some()
                                 && input
@@ -1416,7 +1715,15 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                                     "multi-segment literal in filtered rule input",
                                 ));
                             }
-                            validate_literal_output_capacity(&input, &output, &r.name)?;
+                            if input.0.iter().zip(&output).any(|(term, out)| {
+                                matches!(term.kind, SeqTermKind::Empty)
+                                    && matches!(out, SeqOut::Subs(_))
+                            }) {
+                                return Err(unsupported(
+                                    "feature matrix output paired with an empty element                                      (nothing to modify)",
+                                ));
+                            }
+                            check_captures(&input, &output, &seq_env, &r.name)?;
                             alternatives.push(SeqRewriteClause {
                                 input,
                                 output,
@@ -1439,12 +1746,15 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
             Ok(stmts)
         };
         let body = r.body.try_map(&mut lower_leaf)?;
-        rules.push(LoweredRule {
-            name: r.name.clone(),
-            stage,
-            propagate: r.propagate,
-            body,
-        });
+        push_rule!(
+            rule_section,
+            LoweredRule {
+                name: r.name.clone(),
+                stage,
+                propagate: r.propagate,
+                body,
+            }
+        );
     }
 
     // ── Parse 宣告(D24 子集;需 classes 已齊)──
@@ -1565,7 +1875,9 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
     Ok(Program {
         env,
         tiers,
+        deromanizer: deromanizer_rules,
         rules,
+        romanizer: romanizer_rules,
         classes,
         spellout,
         parse_cfg,

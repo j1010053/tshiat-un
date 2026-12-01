@@ -207,7 +207,7 @@ brackets(word) -> &[Bracket]
 ### 7.2 到 facade API 完成前的實作階段
 
 1. **Block IR(Stage 1 已實作)**:`[L-ARCH]` IR 固定為 `Simultaneous`/`Sequential`/`FirstMatching`,以 snapshot/actions/commit 執行；`propagate` 為正交 wrapper。已驗收 identity rewrite 仍阻擋 `Else:`、`word` stage 每個 pword 獨立選支、平坦層混用 `Then:`/`Else:` 報錯、`.lsc → .qy` 保留平坦 block、跨 branch/domain 的 melody `Insert` 維持空間順序與重複數量,以及刪空 domain 後 `Then:` 的浮游 melody 仍保有原 domain identity；`[L-MISS]` 括號巢狀留給 group 階段。
-2. **Segmental matcher/emitter**:`[L-MISS]` capture(`$1`/`$.1`/`~$1`)、group、數值量詞、matrix 外 negation/exact、`Element`、`$$` 結構輸出;`[L-ARCH]` capture 保存 Word span/association,Match IR 與 Emit IR 分離。Feature-variable binding 的「變數 identity + Feature」雙鍵、互不混淆的 α/β/γ、ASCII canonical aliases `\a\`/`\b\`/`\g\`，以及一般化 `\<ASCII letter>\` parser 已實作並有交換／混寫測試。
+2. **Segmental matcher/emitter**:`[L-ARCH]` capture 已實作,qy 拼法為 `X%1`／`(…)%1`／`{…}%1` 定義、`%1` 引用(qy 不用 `$`;匯入器把 Lexurgy `$1`／`~$1` 都轉為 `%1`,`~` 保留給聯結),引用可先於定義、整條規則一起求解,`%1<tier>` 在匹配側另比對 tier 聯結值(沿用 §2.7 的 `<tier>` 記法);`[L-MISS]` `$.1`(連音節結構複製)、輸出側 `%1<tier>` 複製自主音段、capture 以外的 group、數值量詞、matrix 外 negation/exact、`Element`、`$$` 結構輸出;`[L-ARCH]` Match IR 與 Emit IR 分離。Feature-variable binding 的「變數 identity + Feature」雙鍵、互不混淆的 α/β/γ、ASCII canonical aliases `\a\`/`\b\`/`\g\`，以及一般化 `\<ASCII letter>\` parser 已實作並有交換／混寫測試。
 3. **規則模式**:`[L-MISS]` `ltr`/`rtl`、`defer`/規則引用、`cleanup`/`off`、`report`;`[L-ARCH]` cleanup 由 runner 排程,report 降為 trace checkpoint。
 4. **Word/stage API**:`[T-MISS]` `word_empty`/`word_concat`/`word_associate`/`word_wrap`/`brackets` 與 caller-selected `run(stage, span)`;`[L-ARCH]` 跨詞結構使用 phrase domains 與 seams。
 5. **Notation/diagnostics**:`[T-MISS]` `parse_word`、完整 `render` round-trip、輕量 `run_traced`、`check_phonotactics`、聚合 `Diags`、切分後 NFC。

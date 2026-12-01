@@ -503,7 +503,11 @@ fn delinking_and_losing_a_host_in_one_leaf_keeps_the_empty_domains_ownership() {
     assert!(node.is_floating());
     assert_eq!(node.origin, Some(0));
     assert!(node.origin_morphs.contains(&0));
-    assert_eq!(steps[1].word, steps[0].word);
+    // `probe` matches nothing; as a query rule it only reparses (I38), which
+    // clears the stale flags and leaves the structure as it was.
+    let mut unchanged = steps[0].word.clone();
+    unchanged.stale = steps[1].word.stale;
+    assert_eq!(steps[1].word, unchanged);
     assert_eq!(
         render_tier(tone(&program, &steps[2].word), &program.env.vals),
         "H~μ0"
