@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use tshiatun_core::lifecycle::reparse::ParseSpec;
 use tshiatun_core::repr::feature::FeatBits;
 use tshiatun_core::repr::intern::{SymId, ValId};
 use tshiatun_core::repr::melody::MelodyTier;
@@ -51,6 +52,8 @@ pub enum LoweredStmt {
     MergeAdjacentEqual {
         tier: SymId,
     },
+    /// Rebuild moras and syllables now, stale or not (D23).
+    Reparse,
     Spread {
         tier: SymId,
         val: ValId,
@@ -130,6 +133,22 @@ pub struct ParseCfg {
 }
 
 impl Program {
+    /// The `Parse` declarations as core data; without `Parse mora`/`syllable`
+    /// the nucleus falls back to the `vowel` class.
+    pub fn parse_spec(&self) -> ParseSpec {
+        let config = self.parse_cfg.clone().unwrap_or_default();
+        let nucleus = if config.nucleus.is_empty() {
+            self.classes.get("vowel").cloned().unwrap_or_default()
+        } else {
+            config.nucleus
+        };
+        ParseSpec {
+            nucleus,
+            onset: config.onset,
+            wbp_coda: config.wbp_coda,
+        }
+    }
+
     /// 依名稱找 tier 的 SymId(測試/CLI 便利)。
     pub fn tier_named(&self, name: &str) -> Option<SymId> {
         self.tiers
@@ -1245,6 +1264,15 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                             return Err(unsupported("merge with multiple tiers (needs selector)"));
                         }
                         stmts.push(LoweredStmt::MergeAdjacentEqual { tier: t });
+                    }
+                    Stmt::Reparse { level } => {
+                        // Moras and syllables are parsed together (weight by
+                        // position reads the syllable), so either level
+                        // rebuilds both.
+                        if !matches!(level.as_str(), "mora" | "syllable") {
+                            return Err(unsupported(&format!("reparse {level}")));
+                        }
+                        stmts.push(LoweredStmt::Reparse);
                     }
                     Stmt::Spread {
                         val,

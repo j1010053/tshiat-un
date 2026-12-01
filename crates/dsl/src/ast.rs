@@ -154,6 +154,8 @@ pub enum Stmt {
     },
     /// `merge adjacent-equal`
     MergeAdjacentEqual,
+    /// `reparse mora|syllable`:立即依 Parse 宣告重剖(D23 顯式形)
+    Reparse { level: String },
     /// `spread <值> <方向> [blocked-by <sel>] [within <單位>] [through] [on-conflict <值|stop>]`
     Spread {
         val: String,

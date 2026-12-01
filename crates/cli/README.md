@@ -95,6 +95,8 @@ Spell-out:
   選第一支。trace 仍維持每條 named rule 一筆。
 - 浮游自體段合法且有原位記憶;錨點被刪 → 調浮游(stability)。
 - 空莫拉是可修復的暫態(補償性延長);spell-out 是純函數,雙莫拉 → `ː`。
+- lazy reparse:音段變動只標記過期,下一條讀韻律結構的規則比對前才依 `Parse`
+  重剖;`dominate`/`release` 看舊結構;`reparse syllable` 可顯式重剖(tutorial 03)。
 
 ## 驗證
 

@@ -1,6 +1,7 @@
 //! Input builders for single words and structured phrases.
 
-use tshiatun_core::repr::prosody::{AnchorRef, Level, Span};
+use tshiatun_core::lifecycle::reparse::syllabify;
+use tshiatun_core::repr::prosody::{AnchorRef, Level};
 use tshiatun_core::repr::word::{Bracket, MorphUnit, Seg, Word};
 use unicode_normalization::UnicodeNormalization;
 
@@ -132,77 +133,15 @@ fn build_word_from_ids(
     seg_ids: Vec<tshiatun_core::repr::intern::SymId>,
     source: String,
 ) -> Result<Word, DslError> {
-    let nucleus_ids: Vec<tshiatun_core::repr::intern::SymId> = p
-        .parse_cfg
-        .as_ref()
-        .filter(|config| !config.nucleus.is_empty())
-        .map(|config| config.nucleus.clone())
-        .or_else(|| p.classes.get("vowel").cloned())
-        .unwrap_or_default();
-
     let mut word = Word::new();
     for &sym in &seg_ids {
         let feats = p.env.inv.feats_of(sym).unwrap_or_default();
         word.skeleton.push(Seg::new(sym, feats));
     }
-    let length = word.skeleton.len() as u32;
-    let nuclei: Vec<u32> = (0..length)
-        .filter(|&index| nucleus_ids.contains(&seg_ids[index as usize]))
-        .collect();
-    if nuclei.is_empty() && length > 0 {
-        return Err(DslError::NoNucleus { word: source });
-    }
-
-    let onset_take = |last_in_gap: u32| -> u32 {
-        match p
-            .parse_cfg
-            .as_ref()
-            .and_then(|config| config.onset.as_ref())
-        {
-            None => u32::MAX,
-            Some(class) => u32::from(class.contains(&seg_ids[last_in_gap as usize])),
-        }
-    };
-    let mut syllable_start = 0;
-    for pair in nuclei.windows(2) {
-        let (previous, next) = (pair[0], pair[1]);
-        let gap_length = next - previous - 1;
-        let take = if gap_length == 0 {
-            0
-        } else {
-            onset_take(next - 1).min(gap_length)
-        };
-        let boundary = next - take;
-        word.prosody
-            .syllables
-            .push(Span::new(syllable_start, boundary));
-        syllable_start = boundary;
-    }
-    if length > 0 {
-        word.prosody
-            .syllables
-            .push(Span::new(syllable_start, length));
-    }
-
-    let weight_by_position = p
-        .parse_cfg
-        .as_ref()
-        .and_then(|config| config.wbp_coda.as_ref());
-    for index in 0..length {
-        if nuclei.contains(&index) {
-            word.prosody.moras.push(Span::new(index, index + 1));
-        } else if let Some(class) = weight_by_position {
-            let coda_after_nucleus = word.prosody.syllables.iter().any(|syllable| {
-                syllable.contains_idx(index)
-                    && nuclei
-                        .iter()
-                        .any(|&nucleus| syllable.contains_idx(nucleus) && nucleus < index)
-            });
-            if class.contains(&seg_ids[index as usize]) && coda_after_nucleus {
-                word.prosody.moras.push(Span::new(index, index + 1));
-            }
-        }
-    }
+    let parsed =
+        syllabify(&seg_ids, &p.parse_spec()).ok_or(DslError::NoNucleus { word: source })?;
+    word.prosody.syllables = parsed.syllables;
+    word.prosody.moras = parsed.moras;
 
     for tier in &p.tiers {
         word.melodies.push(tier.clone());

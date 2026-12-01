@@ -5,6 +5,7 @@
 //! `stage` 決定每個 block domain 的可見域；named rules 仍依來源順序執行。
 
 use tshiatun_core::diag::{self, Diag};
+use tshiatun_core::lifecycle::reparse;
 use tshiatun_core::lifecycle::{run, validate, Action, EngineError, VerbClass};
 use tshiatun_core::repr::invariant::InvariantIssue;
 use tshiatun_core::repr::melody::Links;
@@ -42,6 +43,8 @@ fn unscoped_stmt_actions(
         LoweredStmt::Dock { tier, strategy } => verbs::dock(w, *tier, *strategy),
         LoweredStmt::Fill { tier, val } => verbs::fill(w, *tier, *val),
         LoweredStmt::MergeAdjacentEqual { tier } => verbs::merge_adjacent_equal(w, *tier),
+        // Handled before matching (see `read_fresh`).
+        LoweredStmt::Reparse => Ok(Vec::new()),
         LoweredStmt::Spread {
             tier,
             val,
@@ -835,7 +838,44 @@ fn class_of_groups(groups: &[&[LoweredStmt]]) -> VerbClass {
 struct BlockOutcome {
     word: Word,
     matched: bool,
-    reparse_pending: bool,
+    reparse: Reparse,
+}
+
+/// Lazy reparses a rule triggered (D23), reported as info.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reparse {
+    triggered: bool,
+    floated: usize,
+}
+
+impl Reparse {
+    fn absorb(&mut self, other: Reparse) {
+        self.triggered |= other.triggered;
+        self.floated += other.floated;
+    }
+}
+
+/// D23: a query rule reads fresh prosody, so stale moras and syllables are
+/// reparsed right before it matches. Repair and melody-only rules read the
+/// stale structure; lifecycle step 5 only marks it. An explicit `reparse`
+/// statement always reparses.
+fn read_fresh(
+    p: &Program,
+    word: &Word,
+    groups: &[&[LoweredStmt]],
+    note: &mut Reparse,
+) -> Option<Word> {
+    let explicit = groups
+        .iter()
+        .any(|group| group.contains(&LoweredStmt::Reparse));
+    let implicit = class_of_groups(groups) == VerbClass::Query && reparse::is_stale(word);
+    if !explicit && !implicit {
+        return None;
+    }
+    let (fresh, report) = reparse::reparse(word, &p.parse_spec());
+    note.triggered = true;
+    note.floated += report.floated;
+    Some(fresh)
 }
 
 fn run_simultaneous_in_domains(
@@ -844,12 +884,15 @@ fn run_simultaneous_in_domains(
     before: &Word,
     domains: &[DomainHandle],
 ) -> Result<BlockOutcome, EngineError> {
+    let mut reparse = Reparse::default();
+    let fresh = read_fresh(p, before, &[statements], &mut reparse);
+    let before = fresh.as_ref().unwrap_or(before);
     let actions = plan_statements(p, before, statements, domains)?;
     if actions.is_empty() {
         return Ok(BlockOutcome {
             word: before.clone(),
-            matched: false,
-            reparse_pending: false,
+            matched: statements.contains(&LoweredStmt::Reparse),
+            reparse,
         });
     }
 
@@ -857,7 +900,7 @@ fn run_simultaneous_in_domains(
     Ok(BlockOutcome {
         word: outcome.word,
         matched: true,
-        reparse_pending: outcome.reparse_pending,
+        reparse,
     })
 }
 
@@ -888,17 +931,25 @@ fn run_selected_leaves(
         return Ok(BlockOutcome {
             word: before.clone(),
             matched: false,
-            reparse_pending: false,
+            reparse: Reparse::default(),
         });
     }
 
     let mut word = before.clone();
     let mut seen = vec![word.clone()];
-    let mut reparse_pending = false;
+    let mut reparse = Reparse::default();
     let mut iteration = 0usize;
     let mut first_round = true;
 
     loop {
+        let reading: Vec<&[LoweredStmt]> = selected
+            .iter()
+            .filter(|leaf| first_round || leaf.propagate)
+            .map(|leaf| leaf.statements)
+            .collect();
+        if let Some(fresh) = read_fresh(p, &word, &reading, &mut reparse) {
+            word = fresh;
+        }
         let mut fragments = Vec::new();
         let mut active = Vec::new();
         let mut groups = Vec::new();
@@ -927,20 +978,19 @@ fn run_selected_leaves(
             return Ok(BlockOutcome {
                 word,
                 matched: true,
-                reparse_pending,
+                reparse,
             });
         }
 
         let actions = finish_fragments(&word, fragments);
         let outcome = run(&word, &actions, class_of_groups(&groups))?;
-        reparse_pending |= outcome.reparse_pending;
         iteration += 1;
         let next = outcome.word;
         if active.is_empty() || next == word {
             return Ok(BlockOutcome {
                 word: next,
                 matched: true,
-                reparse_pending,
+                reparse,
             });
         }
         if let Some(error) = propagation_guard(p, rule_name, iteration, &seen, &next) {
@@ -960,6 +1010,13 @@ fn run_first_matching_stage_one(
     before: &Word,
     domains: &[DomainHandle],
 ) -> Result<BlockOutcome, EngineError> {
+    let leaves: Vec<&[LoweredStmt]> = blocks
+        .iter()
+        .filter_map(|block| stage_one_leaf(block).map(|(statements, _)| statements))
+        .collect();
+    let mut reparse = Reparse::default();
+    let fresh = read_fresh(p, before, &leaves, &mut reparse);
+    let before = fresh.as_ref().unwrap_or(before);
     let mut remaining = domains.to_vec();
     let mut selected = Vec::new();
     for block in blocks {
@@ -979,7 +1036,10 @@ fn run_first_matching_stage_one(
             break;
         }
     }
-    run_selected_leaves(p, rule_name, before, selected)
+    let mut outcome = run_selected_leaves(p, rule_name, before, selected)?;
+    reparse.absorb(outcome.reparse);
+    outcome.reparse = reparse;
+    Ok(outcome)
 }
 
 fn run_first_matching_fallback(
@@ -991,7 +1051,7 @@ fn run_first_matching_fallback(
 ) -> Result<BlockOutcome, EngineError> {
     let mut word = before.clone();
     let mut matched = false;
-    let mut reparse_pending = false;
+    let mut reparse = Reparse::default();
     for &domain in domains.iter().rev() {
         let domain_before = word.clone();
         for block in blocks {
@@ -999,7 +1059,7 @@ fn run_first_matching_fallback(
             if outcome.matched {
                 word = outcome.word;
                 matched = true;
-                reparse_pending |= outcome.reparse_pending;
+                reparse.absorb(outcome.reparse);
                 break;
             }
         }
@@ -1007,7 +1067,7 @@ fn run_first_matching_fallback(
     Ok(BlockOutcome {
         word,
         matched,
-        reparse_pending,
+        reparse,
     })
 }
 
@@ -1025,17 +1085,17 @@ fn run_block_in_domains(
         RuleBlock::Sequential(blocks) => {
             let mut word = before.clone();
             let mut matched = false;
-            let mut reparse_pending = false;
+            let mut reparse = Reparse::default();
             for block in blocks {
                 let outcome = run_block_in_domains(p, rule_name, block, &word, domains)?;
                 word = outcome.word;
                 matched |= outcome.matched;
-                reparse_pending |= outcome.reparse_pending;
+                reparse.absorb(outcome.reparse);
             }
             Ok(BlockOutcome {
                 word,
                 matched,
-                reparse_pending,
+                reparse,
             })
         }
         RuleBlock::FirstMatching(blocks) => {
@@ -1051,16 +1111,16 @@ fn run_block_in_domains(
             let mut word = before.clone();
             let mut seen = vec![word.clone()];
             let mut matched = false;
-            let mut reparse_pending = false;
+            let mut reparse = Reparse::default();
             let mut iteration = 0usize;
             loop {
                 let outcome = run_block_in_domains(p, rule_name, block, &word, domains)?;
-                reparse_pending |= outcome.reparse_pending;
+                reparse.absorb(outcome.reparse);
                 if !outcome.matched {
                     return Ok(BlockOutcome {
                         word,
                         matched,
-                        reparse_pending,
+                        reparse,
                     });
                 }
                 matched = true;
@@ -1070,7 +1130,7 @@ fn run_block_in_domains(
                     return Ok(BlockOutcome {
                         word: next,
                         matched,
-                        reparse_pending,
+                        reparse,
                     });
                 }
                 if let Some(error) = propagation_guard(p, rule_name, iteration, &seen, &next) {
@@ -1235,11 +1295,11 @@ pub fn run_program(p: &Program, input: Word) -> Result<Vec<StepRecord>, EngineEr
         let mut seen = vec![w.clone()];
         let mut iteration = 0usize;
         let mut matched = false;
-        let mut reparse_pending = false;
+        let mut reparse = Reparse::default();
         loop {
             let outcome = run_block_once(p, rule, &w)?;
             matched |= outcome.matched;
-            reparse_pending |= outcome.reparse_pending;
+            reparse.absorb(outcome.reparse);
             let next = outcome.word;
             iteration += 1;
             if !rule.propagate || next == w {
@@ -1260,9 +1320,13 @@ pub fn run_program(p: &Program, input: Word) -> Result<Vec<StepRecord>, EngineEr
                 rule.name
             ))); // B8
         }
-        if reparse_pending {
+        if reparse.triggered {
+            let floated = match reparse.floated {
+                0 => String::new(),
+                n => format!("; {n} autosegment(s) lost their anchors and float"),
+            };
             diags.push(Diag::info(format!(
-                "rule {}: lazy reparse pending",
+                "rule {}: lazy reparse triggered{floated}",
                 rule.name
             )));
         }

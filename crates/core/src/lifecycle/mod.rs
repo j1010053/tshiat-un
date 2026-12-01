@@ -15,6 +15,7 @@
 pub mod action;
 pub mod commit;
 pub mod error;
+pub mod reparse;
 
 pub use action::{Action, InsertAffinity};
 pub use commit::commit;
