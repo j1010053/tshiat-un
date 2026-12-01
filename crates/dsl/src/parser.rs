@@ -421,6 +421,12 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .then(kw("adjacent-equal"))
         .to(Stmt::MergeAdjacentEqual);
 
+    // A complete statement, so `reparse` can still name a segment symbol.
+    let reparse = kw("reparse")
+        .ignore_then(ident())
+        .then_ignore(end())
+        .map(|level| Stmt::Reparse { level });
+
     let spread = kw("spread")
         .ignore_then(atom())
         .then(ident())
@@ -481,7 +487,7 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .map(|((from, to), env)| Stmt::Rewrite { from, to, env });
 
     choice((
-        stage, insert, dock, fill, merge, spread, shift, dominate, scan_assoc, rewrite,
+        stage, insert, dock, fill, merge, reparse, spread, shift, dominate, scan_assoc, rewrite,
     ))
 }
 
