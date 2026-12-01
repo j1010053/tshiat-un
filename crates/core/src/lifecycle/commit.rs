@@ -10,7 +10,7 @@
 //! 跨層連鎖重編(音段增刪 → 上層 Span / 旋律 link 位移)不在此步,留步驟 5(I10)。
 
 use crate::repr::melody::{Autoseg, Links};
-use crate::repr::prosody::{AnchorRef, Level, Span};
+use crate::repr::prosody::{AnchorRef, Level};
 use crate::repr::word::{Seg, Word};
 
 use super::action::Action;
@@ -28,75 +28,7 @@ pub fn commit(before: &Word, actions: &[Action]) -> Result<Word, EngineError> {
     Ok(after)
 }
 
-/// SegDelete 連鎖(I13):骨架移除 → Span 平移 → 空節點政策(mora keep-empty、
-/// 其餘 delete)→ 無核心音節清理 → 孤兒空莫拉清理 → 旋律 links 重映射
-/// (錨點消失 = on-anchor-loss float,D14;序列原位不動,D6)→ stale 標記。
-fn lower_span_to_segments(word: &Word, lower: Level, span: Span) -> Option<(u32, u32)> {
-    if span.lo == span.hi {
-        let boundary = if span.lo < word.anchor_count(lower) as u32 {
-            anchor_segment_span(word, AnchorRef::new(lower, span.lo))?.0
-        } else if span.lo > 0 {
-            anchor_segment_span(word, AnchorRef::new(lower, span.lo - 1))?.1
-        } else {
-            0
-        };
-        return Some((boundary, boundary));
-    }
-
-    let mut result: Option<(u32, u32)> = None;
-    for index in span.lo..span.hi {
-        let (lo, hi) = anchor_segment_span(word, AnchorRef::new(lower, index))?;
-        result = Some(match result {
-            Some((old_lo, old_hi)) => (old_lo.min(lo), old_hi.max(hi)),
-            None => (lo, hi),
-        });
-    }
-    result
-}
-
-fn anchor_segment_span(word: &Word, anchor: AnchorRef) -> Option<(u32, u32)> {
-    match anchor.level {
-        Level::Segment => ((anchor.index as usize) < word.skeleton.len())
-            .then_some((anchor.index, anchor.index + 1)),
-        Level::Mora => word
-            .prosody
-            .moras
-            .get(anchor.index as usize)
-            .map(|span| (span.lo, span.hi)),
-        Level::Syllable => word
-            .prosody
-            .syllables
-            .get(anchor.index as usize)
-            .map(|span| (span.lo, span.hi)),
-        Level::Foot => word
-            .prosody
-            .feet
-            .get(anchor.index as usize)
-            .copied()
-            .and_then(|span| lower_span_to_segments(word, Level::Syllable, span)),
-        Level::Pword => word
-            .prosody
-            .pwords
-            .get(anchor.index as usize)
-            .copied()
-            .and_then(|span| lower_span_to_segments(word, Level::Foot, span)),
-        // Core does not own the custom-domain registry needed to follow an
-        // arbitrary lower chain. Custom anchors are not rebased in M0 either.
-        Level::Custom(_) => None,
-    }
-}
-
-fn origin_morphs_for_anchor(word: &Word, anchor: AnchorRef) -> smallvec::SmallVec<[usize; 2]> {
-    let Some((lo, hi)) = anchor_segment_span(word, anchor) else {
-        return smallvec::SmallVec::new();
-    };
-    word.morph
-        .iter()
-        .enumerate()
-        .filter(|(_, bracket)| bracket.lo <= lo && hi <= bracket.hi)
-        .map(|(index, _)| index)
-        .collect()
-}
+/// Segment deletion rebases anchors and keeps the original ownership of a floating node.
 
 fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineError> {
     let mut deleted: Vec<usize> = actions
@@ -278,7 +210,7 @@ fn apply_seg_deletes(after: &mut Word, actions: &[Action]) -> Result<(), EngineE
                 } else {
                     if dropped_at.is_none() {
                         dropped_at = Some(coord(l.index));
-                        dropped_morphs = Some(origin_morphs_for_anchor(&before_delete, *l));
+                        dropped_morphs = Some(before_delete.anchor_morphs(*l, None));
                     }
                 }
             }
@@ -418,6 +350,57 @@ fn apply_melodic(after: &mut Word, actions: &[Action]) -> Result<(), EngineError
     Ok(())
 }
 
+enum EdgeEdit {
+    Add(AnchorRef),
+    Remove(AnchorRef),
+}
+
+impl EdgeEdit {
+    fn apply(self, links: &mut Links) {
+        match self {
+            Self::Add(anchor) => add_link(links, anchor),
+            Self::Remove(anchor) => links.retain(|link| *link != anchor),
+        }
+    }
+}
+
+fn edge_edits(
+    tier: crate::repr::intern::SymId,
+    actions: &[Action],
+) -> impl Iterator<Item = (usize, EdgeEdit)> + '_ {
+    actions.iter().filter_map(move |action| match *action {
+        Action::Associate {
+            tier: t,
+            seq_idx,
+            anchor,
+        } if t == tier => Some((seq_idx, EdgeEdit::Add(anchor))),
+        Action::Delink {
+            tier: t,
+            seq_idx,
+            anchor,
+            ..
+        } if t == tier => Some((seq_idx, EdgeEdit::Remove(anchor))),
+        _ => None,
+    })
+}
+
+/// Preview the edge phase of commit for a node whose links will be partitioned
+/// between replacement values. Candidate matching still reads the frozen word.
+pub fn links_after_edits(
+    tier: crate::repr::intern::SymId,
+    seq_idx: usize,
+    links: &Links,
+    actions: &[Action],
+) -> Links {
+    let mut result = links.clone();
+    for (index, edge) in edge_edits(tier, actions) {
+        if index == seq_idx {
+            edge.apply(&mut result);
+        }
+    }
+    result
+}
+
 fn apply_tier(
     after: &mut Word,
     tier: crate::repr::intern::SymId,
@@ -430,40 +413,46 @@ fn apply_tier(
         .ok_or(EngineError::TierNotFound(tier))?;
     let seq_len = after.melodies[ti].seq.len();
 
-    // ── 階段 A:就地改邊(associate/delink),索引指前狀態,不改長度 ──
-    for a in actions {
-        match *a {
-            Action::Associate {
-                tier: t,
-                seq_idx,
-                anchor,
-            } if t == tier => {
-                if seq_idx >= seq_len {
-                    return Err(EngineError::SeqIndexOutOfRange {
-                        tier,
-                        idx: seq_idx,
-                        len: seq_len,
-                    });
-                }
-                add_link(&mut after.melodies[ti].seq[seq_idx].links, anchor);
-            }
+    // Remember only links that actually existed in the input snapshot.
+    let origins: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
             Action::Delink {
                 tier: t,
                 seq_idx,
                 anchor,
-            } if t == tier => {
-                if seq_idx >= seq_len {
-                    return Err(EngineError::SeqIndexOutOfRange {
-                        tier,
-                        idx: seq_idx,
-                        len: seq_len,
-                    });
-                }
-                after.melodies[ti].seq[seq_idx]
-                    .links
-                    .retain(|x| *x != anchor);
+                floating_origin: Some(owners),
+            } if *t == tier
+                && after.melodies[ti]
+                    .seq
+                    .get(*seq_idx)
+                    .is_some_and(|node| node.links.contains(anchor)) =>
+            {
+                Some((*seq_idx, *anchor, owners))
             }
-            _ => {}
+            _ => None,
+        })
+        .collect();
+
+    // ── 階段 A:就地改邊(associate/delink),索引指前狀態,不改長度 ──
+    for (seq_idx, edge) in edge_edits(tier, actions) {
+        let node =
+            after.melodies[ti]
+                .seq
+                .get_mut(seq_idx)
+                .ok_or(EngineError::SeqIndexOutOfRange {
+                    tier,
+                    idx: seq_idx,
+                    len: seq_len,
+                })?;
+        edge.apply(&mut node.links);
+    }
+
+    for (seq_idx, anchor, owners) in origins {
+        let node = &mut after.melodies[ti].seq[seq_idx];
+        if node.is_floating() {
+            node.origin = Some(anchor.index);
+            node.origin_morphs.clone_from(owners);
         }
     }
 
@@ -517,9 +506,9 @@ fn apply_tier(
                         normalize_links(&mut links);
                         let origin_morphs = origin
                             .map(|index| {
-                                origin_morphs_for_anchor(
-                                    after,
+                                after.anchor_morphs(
                                     AnchorRef::new(after.melodies[ti].anchor, index),
+                                    None,
                                 )
                             })
                             .unwrap_or_default();

@@ -11,12 +11,12 @@ use tshiatun_core::lifecycle::{run, validate, Action, EngineError, VerbClass};
 use tshiatun_core::primitives;
 use tshiatun_core::repr::intern::{SymId, ValId};
 use tshiatun_core::repr::invariant::InvariantIssue;
-use tshiatun_core::repr::melody::{Links, Visibility};
+use tshiatun_core::repr::melody::Links;
 use tshiatun_core::repr::prosody::{AnchorRef, Level, Span};
 use tshiatun_core::repr::word::{MorphUnit, Word};
 use tshiatun_core::verbs;
 
-use crate::ast::RuleBlock;
+use crate::ast::{RuleBlock, TierEdit};
 use crate::lower::{LoweredRule, LoweredStmt, Program, Stage};
 
 const PROPAGATION_LIMIT: usize = 1_024;
@@ -37,6 +37,7 @@ fn local_stmt_fragments(
     s: &LoweredStmt,
     projection: Option<&ScopeProjection>,
 ) -> Result<Vec<RemappedAction>, EngineError> {
+    let phrase = w;
     let w = projection.map_or(w, |projection| &projection.word);
     let actions = match s {
         LoweredStmt::InsertFloatingNear {
@@ -47,41 +48,27 @@ fn local_stmt_fragments(
         } => verbs::insert_floating_near(w, *tier, *val, *test, *probe),
         LoweredStmt::Dock { tier, strategy } => verbs::dock(w, *tier, *strategy),
         LoweredStmt::Fill { tier, val } => verbs::fill(w, *tier, *val),
-        LoweredStmt::TierEdit {
-            tier,
-            val,
-            floating,
-            to,
-        } => {
-            let melody = w.tier(*tier).ok_or(EngineError::TierNotFound(*tier))?;
-            let tier_projection = projection.and_then(|projection| projection.tier(*tier));
-            let mut edits = Vec::new();
-            for (index, node) in melody.seq.iter().enumerate() {
-                let visible = if *floating {
-                    node.is_floating()
-                } else {
-                    !node.is_floating() || melody.visible == Visibility::All
-                };
-                if !visible || val.is_some_and(|value| value != node.val) {
-                    continue;
-                }
-                let seq_idx = tier_projection.map_or(index, |tier| tier.seq_map[index]);
-                let links = match projection {
-                    Some(projection) => node
-                        .links
-                        .iter()
-                        .filter_map(|&link| projection.remap_anchor(link))
-                        .collect(),
-                    None => node.links.clone(),
-                };
-                edits.push(RemappedAction::TierEdit {
-                    tier: *tier,
-                    seq_idx,
+        LoweredStmt::TierEdit(rule) => {
+            let melody = w
+                .tier(rule.tier)
+                .ok_or(EngineError::TierNotFound(rule.tier))?;
+            let scope =
+                projection.map_or_else(|| verbs::ExecutionScope::whole(phrase), |p| p.scope);
+            let remap = |link| match projection {
+                Some(p) => p.remap_anchor(link),
+                None => Some(link),
+            };
+            let tier_projection = projection.and_then(|p| p.tier(rule.tier));
+            return Ok(rule
+                .select(p, phrase, melody, scope, remap)?
+                .into_iter()
+                .map(|(index, links)| RemappedAction::TierEdit {
+                    tier: rule.tier,
+                    seq_idx: tier_projection.map_or(index, |tier| tier.seq_map[index]),
                     links,
-                    to: *to,
-                });
-            }
-            return Ok(edits);
+                    edit: rule.edit,
+                })
+                .collect());
         }
         LoweredStmt::MergeAdjacentEqual { tier } => verbs::merge_adjacent_equal(w, *tier),
         LoweredStmt::Spread {
@@ -286,12 +273,13 @@ enum RemappedAction {
         tier: SymId,
         seq_idx: usize,
         links: Links,
-        to: Option<ValId>,
+        edit: TierEdit<ValId>,
     },
 }
 
 #[derive(Debug, Clone)]
 struct ScopeProjection {
+    scope: verbs::ExecutionScope,
     word: Word,
     anchor_maps: Vec<(Level, Vec<u32>)>,
     tiers: Vec<TierProjection>,
@@ -331,11 +319,12 @@ impl ScopeProjection {
                 tier,
                 seq_idx,
                 anchor,
-            } => Some(vec![RemappedAction::Concrete(Action::Delink {
+                ..
+            } => Some(vec![RemappedAction::Concrete(primitives::delink(
                 tier,
-                seq_idx: *self.tier(tier)?.seq_map.get(seq_idx)?,
-                anchor: self.remap_anchor(anchor)?,
-            })]),
+                *self.tier(tier)?.seq_map.get(seq_idx)?,
+                self.remap_anchor(anchor)?,
+            ))]),
             Action::Insert {
                 tier,
                 at,
@@ -632,6 +621,7 @@ fn project_scope(
     }
 
     ScopeProjection {
+        scope,
         word,
         anchor_maps,
         tiers: tier_projections,
@@ -691,7 +681,7 @@ fn statement_fragments(
     Ok(remapped)
 }
 
-fn finish_fragments(w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
+fn finish_fragments(p: &Program, w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
     let mut actions = Vec::new();
     let mut scoped_deletes: Vec<(tshiatun_core::repr::intern::SymId, usize, Links, bool)> =
         Vec::new();
@@ -727,15 +717,15 @@ fn finish_fragments(w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
                 tier,
                 seq_idx,
                 links,
-                to,
+                edit,
             } => {
                 // Each link (or the floating node) is claimed in source order.
                 let claims = tier_edits.entry((tier, seq_idx)).or_default();
                 if links.is_empty() {
-                    claims.entry(None).or_insert(to);
+                    claims.entry(None).or_insert(edit);
                 } else {
                     for link in links {
-                        claims.entry(Some(link)).or_insert(to);
+                        claims.entry(Some(link)).or_insert(edit);
                     }
                 }
             }
@@ -764,14 +754,14 @@ fn finish_fragments(w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
         } else if let Some(claims) = tier_edits.get_mut(&(tier, seq_idx)) {
             // A shared node can be removed by a structural verb in one
             // domain and by an explicit edit in another domain.
-            claims.extend(covered.into_iter().map(|anchor| (Some(anchor), None)));
+            claims.extend(
+                covered
+                    .into_iter()
+                    .map(|anchor| (Some(anchor), TierEdit::Delete)),
+            );
         } else {
             for anchor in covered {
-                let action = Action::Delink {
-                    tier,
-                    seq_idx,
-                    anchor,
-                };
+                let action = primitives::delink(tier, seq_idx, anchor);
                 if !actions.contains(&action) {
                     actions.push(action);
                 }
@@ -780,7 +770,7 @@ fn finish_fragments(w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
     }
     for ((tier, seq_idx), claims) in tier_edits {
         if !deleted.contains(&(tier, seq_idx)) {
-            finish_tier_edit(w, tier, seq_idx, &claims, &mut actions);
+            finish_tier_edit(p, w, tier, seq_idx, &claims, &mut actions);
         }
     }
     normalize_insert_order(&mut actions);
@@ -788,60 +778,104 @@ fn finish_fragments(w: &Word, remapped: Vec<RemappedAction>) -> Vec<Action> {
 }
 
 fn finish_tier_edit(
+    p: &Program,
     w: &Word,
     tier: SymId,
     seq_idx: usize,
-    claims: &HashMap<Option<AnchorRef>, Option<ValId>>,
+    claims: &HashMap<Option<AnchorRef>, TierEdit<ValId>>,
     actions: &mut Vec<Action>,
 ) {
     let Some(source) = w.tier(tier).and_then(|tier| tier.seq.get(seq_idx)) else {
         return;
     };
-    if claims.values().all(|to| *to == Some(source.val)) {
+    let all_same = if source.is_floating() {
+        claims.get(&None)
+    } else {
+        claims.get(&Some(source.links[0])).filter(|edit| {
+            source
+                .links
+                .iter()
+                .all(|link| claims.get(&Some(*link)) == Some(*edit))
+        })
+    };
+    match all_same {
+        Some(TierEdit::Delete) => {
+            actions.push(primitives::delete(tier, seq_idx));
+            return;
+        }
+        Some(TierEdit::Replace(val)) => {
+            if *val != source.val {
+                actions.push(primitives::delete(tier, seq_idx));
+                actions.push(Action::Insert {
+                    tier,
+                    at: Some(seq_idx),
+                    val: *val,
+                    links: source.links.clone(),
+                    origin: source.origin,
+                    inherit_from: Some(seq_idx),
+                });
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let links =
+        tshiatun_core::lifecycle::commit::links_after_edits(tier, seq_idx, &source.links, actions);
+    let changes_value = links.iter().any(|link| {
+        matches!(
+            claims.get(&Some(*link)), Some(TierEdit::Replace(val)) if *val != source.val
+        )
+    });
+    if !changes_value {
+        // The leftmost explicitly detached link supplies the location if the
+        // last association disappears. Partial detachment keeps the node intact.
+        let origin = source
+            .links
+            .iter()
+            .find(|link| claims.get(&Some(**link)) == Some(&TierEdit::Delink));
+        for &anchor in &source.links {
+            if matches!(
+                claims.get(&Some(anchor)),
+                Some(TierEdit::Delete | TierEdit::Delink)
+            ) {
+                let floating_origin = (origin == Some(&anchor))
+                    .then(|| w.anchor_morphs(anchor, Some(&p.env.domains)));
+                actions.push(Action::Delink {
+                    tier,
+                    seq_idx,
+                    anchor,
+                    floating_origin,
+                });
+            }
+        }
         return;
     }
 
-    let mut output: Vec<(ValId, Links)> = Vec::new();
-    if source.is_floating() {
-        if let Some(val) = claims.get(&None).copied().flatten() {
-            output.push((val, Links::new()));
-        }
-    } else {
-        // Keep contiguous runs in melody order when selected domains change
-        // only part of a shared autosegment.
-        for &link in &source.links {
-            if let Some(val) = claims.get(&Some(link)).copied().unwrap_or(Some(source.val)) {
-                if let Some((_, links)) = output.last_mut().filter(|(last, _)| *last == val) {
-                    links.push(link);
-                } else {
-                    output.push((val, std::iter::once(link).collect()));
-                }
-            }
-        }
-        if let [(val, kept)] = output.as_slice() {
-            if *val == source.val {
-                actions.extend(
-                    source
-                        .links
-                        .iter()
-                        .filter(|link| !kept.contains(link))
-                        .map(|&link| primitives::delink(tier, seq_idx, link)),
-                );
-                return;
-            }
+    // Only a partial relabel splits a node. Edges introduced by a sibling
+    // verb retain the source value and removed edges stay absent.
+    let mut runs: Vec<(ValId, Links)> = Vec::new();
+    for link in links {
+        let val = match claims.get(&Some(link)) {
+            Some(TierEdit::Delete | TierEdit::Delink) => continue,
+            Some(TierEdit::Replace(val)) => *val,
+            None => source.val,
+        };
+        if let Some((_, group)) = runs.last_mut().filter(|(last, _)| *last == val) {
+            group.push(link);
+        } else {
+            runs.push((val, std::iter::once(link).collect()));
         }
     }
-
     actions.push(primitives::delete(tier, seq_idx));
-    for (val, links) in output {
-        let intact = links.len() == source.links.len();
+    for (val, links) in runs {
         actions.push(Action::Insert {
             tier,
             at: Some(seq_idx),
             val,
             links,
-            origin: if intact { source.origin } else { None },
-            inherit_from: intact.then_some(seq_idx),
+            origin: None,
+            inherit_from: None,
         });
     }
 }
@@ -923,17 +957,18 @@ fn class_of_groups(groups: &[&[LoweredStmt]]) -> VerbClass {
         return VerbClass::Repair;
     }
     let reads_prosody = groups.iter().flat_map(|group| (*group).iter()).any(|s| {
-        matches!(
-            s,
-            LoweredStmt::InsertFloatingNear { .. }
-                | LoweredStmt::Dock { .. }
-                | LoweredStmt::Fill { .. }
-                | LoweredStmt::Spread { .. }
-                | LoweredStmt::Shift { .. }
-                | LoweredStmt::SequenceRewrite { .. }
-                | LoweredStmt::ScanAssoc { .. }
-                | LoweredStmt::ScanValueRewrite { .. }
-        )
+        matches!(s, LoweredStmt::TierEdit(rule) if rule.context.is_some())
+            || matches!(
+                s,
+                LoweredStmt::InsertFloatingNear { .. }
+                    | LoweredStmt::Dock { .. }
+                    | LoweredStmt::Fill { .. }
+                    | LoweredStmt::Spread { .. }
+                    | LoweredStmt::Shift { .. }
+                    | LoweredStmt::SequenceRewrite { .. }
+                    | LoweredStmt::ScanAssoc { .. }
+                    | LoweredStmt::ScanValueRewrite { .. }
+            )
     });
     if reads_prosody {
         VerbClass::Query
@@ -964,7 +999,7 @@ fn run_simultaneous_in_domains(
         });
     }
 
-    let actions = finish_fragments(before, fragments);
+    let actions = finish_fragments(p, before, fragments);
     let outcome = run(before, &actions, class_of(statements))?;
     Ok(BlockOutcome {
         word: outcome.word,
@@ -1041,7 +1076,7 @@ fn run_selected_leaves(
             });
         }
 
-        let actions = finish_fragments(&word, fragments);
+        let actions = finish_fragments(p, &word, fragments);
         let outcome = run(&word, &actions, class_of_groups(&groups))?;
         reparse_pending |= outcome.reparse_pending;
         iteration += 1;
