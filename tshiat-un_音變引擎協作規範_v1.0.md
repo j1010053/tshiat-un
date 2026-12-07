@@ -213,7 +213,7 @@ brackets(word) -> &[Bracket]
 5. **Notation/diagnostics**:`[T-MISS]` `parse_word`、完整 `render` round-trip、輕量 `run_traced`、`check_phonotactics`、聚合 `Diags`、切分後 NFC。
 6. **Facade**:`[T-MISS]` `parse_program`/明確 dialect entry、`change`、`start_at`/`stop_before`、批次錯誤契約、WASM/API integration tests。完成此階段才稱 API 完成;API 完成不宣稱完整 Lexurgy 相容。
 
-API 後可明確暫緩,但仍須保留可定位診斷:`[L-MISS/deferred]` Deromanizer/Romanizer、進階 floating/first Diacritic;`[L-ARCH/MISS/deferred]` Lexurgy `Syllables:`、syllable feature、stress 匯入 lowering。後者延後的是**相容前端**,不是新增獨立 syllable/stress 語法。
+API 後可明確暫緩,但仍須保留可定位診斷:`[L-MISS/deferred]` 中間羅馬化 `Romanizer-<name>`(`Deromanizer:`/`Romanizer:` 管線邊界 block 已實作)、進階 floating/first Diacritic;`[L-ARCH/MISS/deferred]` Lexurgy `Syllables:`、syllable feature、stress 匯入 lowering。後者延後的是**相容前端**,不是新增獨立 syllable/stress 語法。
 
 ### 7.3 Lauturgie 參考界線
 

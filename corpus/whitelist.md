@@ -11,7 +11,7 @@
 | 音節 = 逐音段標注(`Syllables:`) | Span 韻律層 + 空莫拉 + dominate | I8;D23 lazy reparse |
 | 詞界 `$` | `#` | D19 |
 | 規則套用模型(逐規則全詞掃描) | snapshot-and-actions + parallel/iterative 宣告 | A1/B5/I1 |
-| `Else:`/`defer`/`cleanup` 階層 | 匯入器映射待補 | docs/02 §13 開放項 |
+| `defer`/`cleanup` 階層 | 匯入器映射待補(`Else:` 已映射到 `FirstMatching`) | docs/02 §13 開放項 |
 | 多值特徵矩陣直接改寫任意特徵 | M0 子集僅欄位 set_field + Inventory 反查 | I12(無對應=error) |
 
 ## 黃金測試(步驟 7 執行級確認)

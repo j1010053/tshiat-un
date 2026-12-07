@@ -27,7 +27,8 @@ phonological phrase。規則端的 `#` 是每個詞的邊緣，`##` 是兩詞之
 目前可執行的線性／音段子集：
 
 - `Feature`（含 `*default`）、`Symbol`、平面 `Class` 與未宣告 opaque literal。
-- 多音段 input/output literal（依宣告 symbol 貪婪切分，支援合併）、`*` 刪除、
+- 多音段 input/output literal（依宣告 symbol 貪婪切分，支援合併與 1→N 擴張，
+  例如 `a => bc`）、`*` 刪除、空元素插入（`* => e / _ #`）、
   `?`／`*`／`+` 量詞與有序回溯。
 - `{A, B} => {C, D}` 位置配對、同 expression 重疊優先序。
 - 矩陣否定 `!value`、獨立特徵變數 `α/β/γFeature`（ASCII 可寫
@@ -38,20 +39,19 @@ phonological phrase。規則端的 `#` 是每個詞的邊緣，`##` 是兩詞之
   `{ }` 建立巢狀 grouped block，`Then:`／`Else:` 可尾接 `{`，並可與
   `propagate` 組合。
 - 簡單非 floating、非重音的附加符號；轉換器會產生對應 Symbol variants。
+- `Deromanizer:`／`Romanizer:` 區塊：分別在所有規則之前／之後執行。
 - capture：Lexurgy `@cons$1`／`( … )$1`／`$1`／`~$1` 轉為 qy `@cons%1`／
   `( … )%1`／`%1`／`%1`（語法見 tutorial 02）。
 
 目前明確暫緩：
 
-- Deromanizer／Romanizer。
+- 中間羅馬化 `Romanizer-<name>:`（需要多個輸出欄）。
 - Syllables、syllable feature、stress 與 autosegment `Element`。
 - 連音節結構一起複製的 capture（`$.1`）、以 `$$` 作結構替換／接詞；環境中的
   同一實體行、沒有 repeater 的裸 `$$` 已可轉為 qy `##`，轉換器並會為該
   rule block 加上 `stage: phrase`。
 - capture 以外的 Lexurgy 括號 group 自動轉換（`.qy` 引擎本身已支援 `{ }` grouped block）、
   數值量詞範圍、`ltr`／`rtl` 與 floating／`first` 等進階附加符號。
-- 會增加音段數的 literal replacement（例如 `a => bc`）；CLI 目前會拒絕，
-  不會以單一 opaque symbol 近似。
 
 上述暫緩項目不會被靜默近似成另一種 qy 語意。
 
