@@ -115,6 +115,7 @@ mod tests {
                 val: ValId(1),
                 links: Default::default(),
                 origin: None,
+                inherit_from: None,
             }],
         )
         .unwrap();
@@ -185,6 +186,7 @@ mod tests {
                 val: ValId(1),
                 links: Default::default(),
                 origin: None,
+                inherit_from: None,
             }],
         )
         .unwrap();

@@ -73,6 +73,64 @@ impl Word {
         }
     }
 
+    /// Segment coordinates of an anchor, following the declared lower levels.
+    /// An empty prosodic node has a zero-width span.
+    pub fn anchor_segment_span(
+        &self,
+        anchor: AnchorRef,
+        domains: Option<&super::domain::DomainRegistry>,
+    ) -> Option<(u32, u32)> {
+        if anchor.level == Level::Segment {
+            return self
+                .anchor_exists(anchor)
+                .then_some((anchor.index, anchor.index + 1));
+        }
+        let span = self
+            .prosody
+            .level(anchor.level)?
+            .get(anchor.index as usize)?;
+        let lower = match anchor.level {
+            Level::Custom(id) => domains?.get(id)?.lower,
+            level => level.lower()?,
+        };
+        if lower == Level::Segment {
+            return Some((span.lo, span.hi));
+        }
+        let child = |index| self.anchor_segment_span(AnchorRef::new(lower, index), domains);
+        if span.is_empty_node() {
+            let position = if span.lo < self.anchor_count(lower) as u32 {
+                child(span.lo)?.0
+            } else if span.lo > 0 {
+                child(span.lo - 1)?.1
+            } else {
+                0
+            };
+            return Some((position, position));
+        }
+        let mut bounds = child(span.lo)?;
+        for index in span.lo + 1..span.hi {
+            let (lo, hi) = child(index)?;
+            bounds = (bounds.0.min(lo), bounds.1.max(hi));
+        }
+        Some(bounds)
+    }
+
+    pub fn anchor_morphs(
+        &self,
+        anchor: AnchorRef,
+        domains: Option<&super::domain::DomainRegistry>,
+    ) -> smallvec::SmallVec<[usize; 2]> {
+        let Some((lo, hi)) = self.anchor_segment_span(anchor, domains) else {
+            return smallvec::SmallVec::new();
+        };
+        self.morph
+            .iter()
+            .enumerate()
+            .filter(|(_, bracket)| bracket.lo <= lo && hi <= bracket.hi)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     pub fn anchor_exists(&self, a: AnchorRef) -> bool {
         (a.index as usize) < self.anchor_count(a.level)
     }

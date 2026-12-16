@@ -22,6 +22,7 @@ use tshiatun_core::verbs::{
 };
 
 use crate::ast::*;
+use crate::tier_edit::{TierContext, TierContextBranch, TierEditRule, TierNeighbor};
 
 /// 規則的執行域：逐 stem、逐 prosodic word，或整個 phonological phrase。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +50,7 @@ pub enum LoweredStmt {
         tier: SymId,
         val: ValId,
     },
+    TierEdit(TierEditRule),
     MergeAdjacentEqual {
         tier: SymId,
     },
@@ -164,6 +166,10 @@ pub enum LowerError {
     UnknownName(String),
     #[error("melody value {0:?} not found in any declared tier alphabet")]
     UnknownMelodyValue(String),
+    #[error("melody value {value:?} is not declared on tier {tier:?}")]
+    UnknownTierValue { tier: String, value: String },
+    #[error("rule {rule:?}: {what}")]
+    InvalidTierEdit { rule: String, what: String },
     #[error("rule {rule:?}: {what} is not supported in M0 step 4")]
     Unsupported { rule: String, what: String },
     /// 規則本身寫錯(而非功能未實作),故不套「尚未支援」的外層句。
@@ -687,6 +693,44 @@ fn lower_seq_output(
     Ok(result)
 }
 
+fn lower_env_branch(
+    env: &Env,
+    melody: &[MelodyTier],
+    names: &FeatNames,
+    classes: &HashMap<String, Vec<SymId>>,
+    branch: &EnvBranch,
+    rule: &str,
+) -> Result<SeqEnvBranch, LowerError> {
+    let peripheral_pre = branch
+        .pre
+        .as_ref()
+        .and_then(|pattern| pattern.0.first())
+        .is_some_and(|term| term.repeat != Repeat::ONE);
+    let peripheral_post = branch
+        .post
+        .as_ref()
+        .and_then(|pattern| pattern.0.last())
+        .is_some_and(|term| term.repeat != Repeat::ONE);
+    if peripheral_pre || peripheral_post {
+        return Err(LowerError::Unsupported {
+            rule: rule.to_owned(),
+            what: "variable repeater at the outer edge of an environment".to_owned(),
+        });
+    }
+    Ok(SeqEnvBranch {
+        pre: branch
+            .pre
+            .as_ref()
+            .map(|p| lower_seq_pattern(env, melody, names, classes, p, rule))
+            .transpose()?,
+        post: branch
+            .post
+            .as_ref()
+            .map(|p| lower_seq_pattern(env, melody, names, classes, p, rule))
+            .transpose()?,
+    })
+}
+
 fn lower_seq_env(
     env: &Env,
     melody: &[MelodyTier],
@@ -695,36 +739,8 @@ fn lower_seq_env(
     source: Option<&RuleEnv>,
     rule: &str,
 ) -> Result<SeqEnv, LowerError> {
-    let lower_branch = |branch: &EnvBranch| -> Result<SeqEnvBranch, LowerError> {
-        let peripheral_pre = branch
-            .pre
-            .as_ref()
-            .and_then(|pattern| pattern.0.first())
-            .is_some_and(|term| term.repeat != Repeat::ONE);
-        let peripheral_post = branch
-            .post
-            .as_ref()
-            .and_then(|pattern| pattern.0.last())
-            .is_some_and(|term| term.repeat != Repeat::ONE);
-        if peripheral_pre || peripheral_post {
-            return Err(LowerError::Unsupported {
-                rule: rule.to_owned(),
-                what: "variable repeater at the outer edge of an environment".to_owned(),
-            });
-        }
-        Ok(SeqEnvBranch {
-            pre: branch
-                .pre
-                .as_ref()
-                .map(|p| lower_seq_pattern(env, melody, names, classes, p, rule))
-                .transpose()?,
-            post: branch
-                .post
-                .as_ref()
-                .map(|p| lower_seq_pattern(env, melody, names, classes, p, rule))
-                .transpose()?,
-        })
-    };
+    let lower_branch =
+        |branch: &EnvBranch| lower_env_branch(env, melody, names, classes, branch, rule);
     match source {
         None => Ok(SeqEnv::default()),
         Some(source) => Ok(SeqEnv {
@@ -783,6 +799,215 @@ fn collect_environment_literals(environment: &RuleEnv, names: &mut Vec<String>) 
             collect_pattern_literals(pattern, names);
         }
     }
+}
+
+fn tier_value_id(env: &Env, tier: &MelodyTier, value: &str) -> Option<ValId> {
+    tier.alphabet
+        .iter()
+        .copied()
+        .find(|candidate| env.vals.resolve(*candidate) == Some(value))
+}
+
+fn resolve_value_in_tier(
+    env: &Env,
+    tiers: &[MelodyTier],
+    tier: SymId,
+    value: &str,
+) -> Result<ValId, LowerError> {
+    tiers
+        .iter()
+        .find(|t| t.name == tier)
+        .and_then(|t| tier_value_id(env, t, value))
+        .ok_or_else(|| LowerError::UnknownTierValue {
+            tier: env.syms.resolve(tier).unwrap_or("?").to_owned(),
+            value: value.to_owned(),
+        })
+}
+
+/// Read one side from the hole outwards. A sequence of qualified values walks
+/// the melody tier, while ordinary literals, classes and boundaries walk segments.
+fn lower_tier_side(
+    env: &Env,
+    tiers: &[MelodyTier],
+    primary: SymId,
+    side: Option<&Pattern>,
+    left: bool,
+    rule: &str,
+) -> Result<(Option<Pattern>, Vec<TierNeighbor>), LowerError> {
+    let Some(pattern) = side else {
+        return Ok((None, Vec::new()));
+    };
+    if !pattern.0.iter().any(|term| {
+        term.selector
+            .0
+            .iter()
+            .any(|el| matches!(el, Element::TierValue { .. }))
+    }) {
+        return Ok((Some(pattern.clone()), Vec::new()));
+    }
+    let invalid = |what: &str| LowerError::Unsupported {
+        rule: rule.to_owned(),
+        what: what.to_owned(),
+    };
+    let mut neighbors = Vec::new();
+    let mut seams = 0;
+    for i in 0..pattern.0.len() {
+        let term = &pattern.0[if left { pattern.0.len() - 1 - i } else { i }];
+        if term.repeat != Repeat::ONE {
+            return Err(invalid("quantifier on a melody neighbor"));
+        }
+        match term.selector.0.as_slice() {
+            [Element::InterWordBoundary] => seams += 1,
+            [Element::TierValue { tier, value }] => {
+                if env.syms.resolve(primary) != Some(tier.as_str()) {
+                    return Err(invalid("melody adjacency requires the target tier; use _~<tier>value for a shared anchor"));
+                }
+                neighbors.push(TierNeighbor {
+                    value: resolve_value_in_tier(env, tiers, primary, value)?,
+                    seams,
+                });
+                seams = 0;
+            }
+            _ => {
+                return Err(invalid(
+                    "mixed segment and melody terms on one side of the target",
+                ))
+            }
+        }
+    }
+    if seams != 0 {
+        return Err(invalid("## without a following melody neighbor"));
+    }
+    Ok((None, neighbors))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_tier_context(
+    env: &Env,
+    names: &FeatNames,
+    classes: &HashMap<String, Vec<SymId>>,
+    tiers: &[MelodyTier],
+    primary: SymId,
+    source: Option<&RuleEnv<TierEnvBranch>>,
+    filter: Option<&SegPredicate>,
+    rule: &str,
+) -> Result<Option<Box<TierContext>>, LowerError> {
+    if source.is_none() && filter.is_none() {
+        return Ok(None);
+    }
+    let mut context = TierContext {
+        filter: filter.cloned(),
+        ..TierContext::default()
+    };
+    let lower = |branch: &TierEnvBranch| -> Result<TierContextBranch, LowerError> {
+        let (pre, before) =
+            lower_tier_side(env, tiers, primary, branch.sides.pre.as_ref(), true, rule)?;
+        let (post, after) =
+            lower_tier_side(env, tiers, primary, branch.sides.post.as_ref(), false, rule)?;
+        let linked = branch
+            .linked
+            .as_ref()
+            .map(|(qualifier, value)| {
+                let mut matching = tiers.iter().filter(|t| match qualifier {
+                    Some(name) => env.syms.resolve(t.name) == Some(name.as_str()),
+                    None => tier_value_id(env, t, value).is_some(),
+                });
+                let tier = matching.next().ok_or_else(|| match qualifier {
+                    Some(name) => LowerError::UnknownName(name.clone()),
+                    None => LowerError::UnknownMelodyValue(value.clone()),
+                })?;
+                if matching.next().is_some() {
+                    return Err(LowerError::Unsupported {
+                        rule: rule.to_owned(),
+                        what: format!(
+                            "ambiguous association to {value:?}; qualify it as _~<tier>{value}"
+                        ),
+                    });
+                }
+                Ok((
+                    tier.name,
+                    resolve_value_in_tier(env, tiers, tier.name, value)?,
+                ))
+            })
+            .transpose()?;
+        let segments =
+            lower_env_branch(env, tiers, names, classes, &EnvBranch { pre, post }, rule)?;
+        Ok(TierContextBranch {
+            segments,
+            before,
+            after,
+            linked,
+        })
+    };
+    if let Some(source) = source {
+        context.positive = source
+            .positive
+            .iter()
+            .map(lower)
+            .collect::<Result<_, _>>()?;
+        context.negative = source
+            .negative
+            .iter()
+            .map(lower)
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(Some(Box::new(context)))
+}
+
+fn lower_tier_target(
+    env: &Env,
+    tiers: &[MelodyTier],
+    target: &TierEditTarget,
+    rule: &str,
+) -> Result<(SymId, Option<ValId>, bool), LowerError> {
+    let invalid = |what| LowerError::InvalidTierEdit {
+        rule: rule.to_owned(),
+        what,
+    };
+    let name = target.name.as_str();
+    if name == "Ø" || (name == "floating" && target.tier.is_none()) {
+        return Err(invalid("expected a tier name or <tier>value".into()));
+    }
+    let named_tier = |name| {
+        tiers
+            .iter()
+            .find(|tier| env.syms.resolve(tier.name) == Some(name))
+    };
+    let (tier, val) = if let Some(qualifier) = target.tier.as_deref() {
+        let tier =
+            named_tier(qualifier).ok_or_else(|| LowerError::UnknownName(qualifier.to_owned()))?;
+        (
+            tier,
+            Some(resolve_value_in_tier(env, tiers, tier.name, name)?),
+        )
+    } else if let Some(tier) = named_tier(name) {
+        (tier, None)
+    } else {
+        let mut matches = tiers
+            .iter()
+            .filter_map(|tier| tier_value_id(env, tier, name).map(|val| (tier, Some(val))));
+        let matched = matches
+            .next()
+            .ok_or_else(|| LowerError::UnknownName(name.to_owned()))?;
+        if matches.next().is_some() {
+            return Err(invalid(format!(
+                "melody value {name:?} is declared on multiple tiers; qualify it as <tier>{name}"
+            )));
+        }
+        matched
+    };
+    if tiers
+        .iter()
+        .filter(|candidate| candidate.name == tier.name)
+        .nth(1)
+        .is_some()
+    {
+        let tier_name = env.syms.resolve(tier.name).unwrap_or("?");
+        return Err(invalid(format!(
+            "melody tier {tier_name:?} is declared more than once"
+        )));
+    }
+    Ok((tier.name, val, target.floating))
 }
 
 pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
@@ -900,6 +1125,20 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
         .filter(|rule| rule.scan.is_none());
     for rule in all_segmental_rules {
         for statement in rule.body.statements() {
+            if let Stmt::TierEdit {
+                env: Some(environment),
+                ..
+            } = statement
+            {
+                for branch in environment.positive.iter().chain(&environment.negative) {
+                    for side in [&branch.sides.pre, &branch.sides.post]
+                        .into_iter()
+                        .flatten()
+                    {
+                        collect_pattern_literals(side, &mut opaque_literals);
+                    }
+                }
+            }
             if let Stmt::Rewrite {
                 from,
                 to,
@@ -1253,6 +1492,38 @@ pub fn lower(file: &FileAst) -> Result<Program, LowerError> {
                             return Err(unsupported("fill value not in tier alphabet"));
                         }
                         stmts.push(LoweredStmt::Fill { tier: t, val: vid });
+                    }
+                    Stmt::TierEdit {
+                        target,
+                        edit,
+                        env: context,
+                    } => {
+                        let (tier, val, floating) =
+                            lower_tier_target(&env, &tiers, target, &r.name)?;
+                        let edit = match edit {
+                            TierEdit::Delete => TierEdit::Delete,
+                            TierEdit::Delink => TierEdit::Delink,
+                            TierEdit::Replace(to) => {
+                                TierEdit::Replace(resolve_value_in_tier(&env, &tiers, tier, to)?)
+                            }
+                        };
+                        let context = lower_tier_context(
+                            &env,
+                            &names,
+                            &classes,
+                            &tiers,
+                            tier,
+                            context.as_ref(),
+                            rule_filter.as_ref(),
+                            &r.name,
+                        )?;
+                        stmts.push(LoweredStmt::TierEdit(TierEditRule {
+                            tier,
+                            val,
+                            floating,
+                            edit,
+                            context,
+                        }));
                     }
                     Stmt::MergeAdjacentEqual => {
                         // M0:單 tier 檔案;多 tier 時需受詞消歧(D26),暫取唯一 tier

@@ -157,6 +157,7 @@ pub fn assoc_at(
                 val,
                 links,
                 origin: Some(anchor),
+                inherit_from: None,
             }]
         }
     })
@@ -197,6 +198,7 @@ pub fn value_rewrite(
             val: to,
             links,
             origin: None,
+            inherit_from: None,
         });
     }
     Ok(acts)

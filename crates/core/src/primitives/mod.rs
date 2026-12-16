@@ -40,6 +40,7 @@ pub fn delink(tier: SymId, seq_idx: usize, anchor: AnchorRef) -> Action {
         tier,
         seq_idx,
         anchor,
+        floating_origin: None,
     }
 }
 
@@ -52,6 +53,7 @@ pub fn insert(tier: SymId, at: Option<usize>, val: ValId, links: Links) -> Actio
         val,
         links,
         origin: None,
+        inherit_from: None,
     }
 }
 
@@ -63,6 +65,7 @@ pub fn insert_floating_at(tier: SymId, at: Option<usize>, val: ValId, origin: u3
         val,
         links: Links::new(),
         origin: Some(origin),
+        inherit_from: None,
     }
 }
 

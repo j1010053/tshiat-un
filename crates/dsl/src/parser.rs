@@ -360,7 +360,13 @@ fn repeat() -> impl Parser<Tok, Repeat, Error = Simple<Tok>> + Clone {
 }
 
 fn pattern() -> impl Parser<Tok, Pattern, Error = Simple<Tok>> + Clone {
-    let term = selector()
+    pattern_with(selector())
+}
+
+fn pattern_with(
+    term: impl Parser<Tok, Selector, Error = Simple<Tok>> + Clone + 'static,
+) -> impl Parser<Tok, Pattern, Error = Simple<Tok>> + Clone {
+    let term = term
         .then(repeat().or_not())
         .then(capture_mark().or_not())
         .map(|((selector, repeat), capture)| PatternTerm {
@@ -436,25 +442,51 @@ fn env_branch() -> impl Parser<Tok, EnvBranch, Error = Simple<Tok>> + Clone {
         .map(|(pre, post)| EnvBranch { pre, post })
 }
 
-fn env_branches() -> impl Parser<Tok, Vec<EnvBranch>, Error = Simple<Tok>> + Clone {
-    env_branch()
-        .separated_by(just(Tok::Comma))
-        .at_least(1)
-        .delimited_by(just(Tok::LBrace), just(Tok::RBrace))
-        .or(env_branch().map(|e| vec![e]))
+fn tier_env_branch() -> impl Parser<Tok, TierEnvBranch, Error = Simple<Tok>> + Clone {
+    let qualifier = ident().delimited_by(just(Tok::Lt), just(Tok::Gt));
+    let qualified = qualifier
+        .clone()
+        .then(atom())
+        .map(|(tier, value)| Selector(vec![Element::TierValue { tier, value }]));
+    let side = pattern_with(qualified.or(selector())).or_not();
+    let linked = just(Tok::Tilde).ignore_then(qualifier.or_not().then(atom()));
+    side.clone()
+        .then_ignore(just(Tok::Underscore))
+        .then(linked.or_not())
+        .then(side)
+        .map(|((pre, linked), post)| TierEnvBranch {
+            sides: EnvBranch { pre, post },
+            linked,
+        })
 }
 
 /// `/ positive [// negative]`；positive/negative 均可為環境 alternatives。
 fn rule_env() -> impl Parser<Tok, RuleEnv, Error = Simple<Tok>> + Clone {
+    rule_env_with(env_branch())
+}
+
+fn rule_env_with<B: Clone>(
+    branch: impl Parser<Tok, B, Error = Simple<Tok>> + Clone,
+) -> impl Parser<Tok, RuleEnv<B>, Error = Simple<Tok>> + Clone {
+    let branches = branch
+        .clone()
+        .separated_by(just(Tok::Comma))
+        .at_least(1)
+        .delimited_by(just(Tok::LBrace), just(Tok::RBrace))
+        .or(branch.map(|e| vec![e]));
     let positive = just(Tok::Slash)
-        .ignore_then(env_branches())
-        .then(just(Tok::DoubleSlash).ignore_then(env_branches()).or_not())
+        .ignore_then(branches.clone())
+        .then(
+            just(Tok::DoubleSlash)
+                .ignore_then(branches.clone())
+                .or_not(),
+        )
         .map(|(positive, negative)| RuleEnv {
             positive,
             negative: negative.unwrap_or_default(),
         });
     let exclusion_only = just(Tok::DoubleSlash)
-        .ignore_then(env_branches())
+        .ignore_then(branches)
         .map(|negative| RuleEnv {
             positive: Vec::new(),
             negative,
@@ -490,6 +522,44 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .then(atom())
         .then(kw("within").ignore_then(ident()).or_not())
         .map(|((tier, val), within)| Stmt::Fill { tier, val, within });
+
+    let named_target = ident()
+        .delimited_by(just(Tok::Lt), just(Tok::Gt))
+        .or_not()
+        .then(atom());
+    let floating_first = kw("floating")
+        .then_ignore(just(Tok::Amp))
+        .ignore_then(named_target.clone())
+        .map(|(tier, name)| TierEditTarget {
+            tier,
+            name,
+            floating: true,
+        });
+    let edit_target = floating_first
+        .or(named_target
+            .then(just(Tok::Amp).ignore_then(kw("floating")).or_not())
+            .map(|((tier, name), floating)| TierEditTarget {
+                tier,
+                name,
+                floating: floating.is_some(),
+            }))
+        .boxed();
+    // Require a complete verb statement so the names can still be segment symbols.
+    let remove = kw("delete")
+        .to(TierEdit::Delete)
+        .or(kw("delink").to(TierEdit::Delink))
+        .then(edit_target.clone());
+    let replace = kw("replace")
+        .ignore_then(edit_target)
+        .then_ignore(just(Tok::Arrow))
+        .then(atom())
+        .map(|(target, value)| (TierEdit::Replace(value), target));
+    let tier_edit = remove
+        .or(replace)
+        .then(rule_env_with(tier_env_branch()).or_not())
+        .then_ignore(end())
+        .map(|((edit, target), env)| Stmt::TierEdit { target, edit, env })
+        .boxed();
 
     let merge = kw("merge")
         .then(kw("adjacent-equal"))
@@ -561,7 +631,8 @@ fn stmt() -> impl Parser<Tok, Stmt, Error = Simple<Tok>> + Clone {
         .map(|((from, to), env)| Stmt::Rewrite { from, to, env });
 
     choice((
-        stage, insert, dock, fill, merge, reparse, spread, shift, dominate, scan_assoc, rewrite,
+        stage, insert, dock, fill, tier_edit, merge, reparse, spread, shift, dominate, scan_assoc,
+        rewrite,
     ))
 }
 
@@ -704,6 +775,8 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         .map(|m| HeaderModifier::Filter(Selector(vec![Element::Matrix(m)])))
         .or(choice((kw("propagate"), kw("Propagate"))).to(HeaderModifier::Propagate));
 
+    // Reuse the statement parser for standalone statements and inline blocks.
+    let statement = stmt().boxed();
     let header = ident()
         .try_map(|s, span| {
             if s == "stage" {
@@ -714,7 +787,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         })
         .then(header_modifier.repeated())
         .then_ignore(just(Tok::Colon))
-        .then(stmt().or_not())
+        .then(statement.clone().or_not())
         .map(|((name, modifiers), inline)| {
             let mut filter = None;
             let mut propagate = false;
@@ -758,7 +831,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         just(Tok::LBrace)
             .then_ignore(end())
             .map(|_| (None::<Stmt>, true)),
-        stmt().or_not().map(|inline| (inline, false)),
+        statement.clone().or_not().map(|inline| (inline, false)),
     )))
     .map(
         |((kind, propagate), (inline, open_group))| Line::BlockBoundary {
@@ -784,7 +857,7 @@ fn line_parser() -> impl Parser<Tok, Line, Error = Simple<Tok>> {
         block_boundary,
         group_open,
         group_close,
-        stmt().map(Line::Stmt),
+        statement.map(Line::Stmt),
         header,
     ))
     .then_ignore(end())

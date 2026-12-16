@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod lexurgy;
 pub mod lower;
 pub mod parser;
+pub mod tier_edit;
 
 pub use build::{build_phrase, build_phrases, build_word};
 pub use exec::{run_program, surface, surface_phrase, StepRecord};

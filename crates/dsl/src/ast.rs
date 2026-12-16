@@ -46,6 +46,8 @@ pub enum Element {
     ClassRef(String),
     /// `<mora>`(韻律層引用)
     LevelRef(String),
+    /// Qualified melody value in a tier-edit environment.
+    TierValue { tier: String, value: String },
     /// `floating`
     Floating,
     /// `Ø`(零特徵)
@@ -124,9 +126,31 @@ pub struct EnvBranch {
 
 /// 規則環境 `/ positive // negative`；兩側皆可用 `{...}` 列出分支。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleEnv {
-    pub positive: Vec<EnvBranch>,
-    pub negative: Vec<EnvBranch>,
+pub struct RuleEnv<B = EnvBranch> {
+    pub positive: Vec<B>,
+    pub negative: Vec<B>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierEnvBranch {
+    pub sides: EnvBranch,
+    /// A direct association on the target anchor, as in `_~H` or `_~<register>D`.
+    pub linked: Option<(Option<String>, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierEdit<V> {
+    Delete,
+    Delink,
+    Replace(V),
+}
+
+/// A tier name, a bare melody value, or a value qualified by its tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierEditTarget {
+    pub tier: Option<String>,
+    pub name: String,
+    pub floating: bool,
 }
 
 /// 規則內語句。
@@ -151,6 +175,12 @@ pub enum Stmt {
         tier: String,
         val: String,
         within: Option<String>,
+    },
+    /// Edit a melody node or its selected associations in the given environment.
+    TierEdit {
+        target: TierEditTarget,
+        edit: TierEdit<String>,
+        env: Option<RuleEnv<TierEnvBranch>>,
     },
     /// `merge adjacent-equal`
     MergeAdjacentEqual,

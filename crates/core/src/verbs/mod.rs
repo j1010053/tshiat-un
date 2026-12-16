@@ -605,7 +605,7 @@ fn tier_values(w: &Word, tier: SymId, idx: usize) -> smallvec::SmallVec<[ValId; 
         .iter()
         .filter(|autoseg| {
             autoseg.links.iter().any(|&anchor| {
-                crate::lifecycle::commit::anchor_segment_span(w, anchor)
+                w.anchor_segment_span(anchor, None)
                     .is_some_and(|(lo, hi)| lo as usize <= idx && idx < hi as usize)
             })
         })
@@ -724,7 +724,8 @@ fn word_brackets(w: &Word) -> Vec<(u32, u32)> {
     words
 }
 
-fn inter_word_boundaries(w: &Word) -> Vec<u32> {
+/// Coordinates of actual seams between adjacent word brackets.
+pub fn inter_word_boundaries(w: &Word) -> Vec<u32> {
     word_brackets(w)
         .windows(2)
         .filter_map(|pair| (pair[0].1 == pair[1].0).then_some(pair[0].1))
@@ -1413,22 +1414,91 @@ fn env_branch_matches(
     Ok(None)
 }
 
-fn environment_matches(
+/// A rule's filtered segment axis in original phrase coordinates. Tier rules
+/// use the same environment matcher and structural boundaries as rewrites.
+#[derive(Debug)]
+pub struct SegmentContext<'w> {
+    word: &'w Word,
+    scope: ExecutionScope,
+    axis: Vec<usize>,
+    filtered: bool,
+}
+
+impl<'w> SegmentContext<'w> {
+    pub fn new(word: &'w Word, scope: ExecutionScope, filter: Option<&SegPredicate>) -> Self {
+        let axis = (scope.lo as usize..scope.hi as usize)
+            .filter(|&index| {
+                filter.is_none_or(|p| {
+                    p.matches_with_bindings(word, index, &mut MatchBindings::default())
+                })
+            })
+            .collect();
+        Self {
+            word,
+            scope,
+            axis,
+            filtered: filter.is_some(),
+        }
+    }
+
+    /// `None` means there is no positive clause. An empty filtered iterator
+    /// means positive clauses were present but their melody conditions failed.
+    pub fn matches<'a>(
+        &self,
+        span: Option<(u32, u32)>,
+        positive: Option<impl Iterator<Item = &'a SeqEnvBranch>>,
+        mut negative: impl Iterator<Item = &'a SeqEnvBranch>,
+    ) -> Result<bool, EngineError> {
+        let Some((lo, hi)) = span
+            .map(|(lo, hi)| (lo.max(self.scope.lo), hi.min(self.scope.hi)))
+            .filter(|(lo, hi)| lo <= hi)
+        else {
+            // A floating node without a surviving location can still match
+            // purely melodic conditions. It has no segment environment.
+            let empty = |b: &SeqEnvBranch| b.pre.is_none() && b.post.is_none();
+            return Ok(!self.filtered
+                && positive.is_none_or(|mut branches| branches.any(empty))
+                && !negative.any(empty));
+        };
+        let start = self.axis.partition_point(|&index| index < lo as usize);
+        let end = self.axis.partition_point(|&index| index < hi as usize);
+        if self.filtered && start == end {
+            return Ok(false);
+        }
+        let target = &self.axis[start..end];
+        Ok(environment_matches(
+            self.word,
+            self.scope,
+            &self.axis,
+            positive,
+            negative,
+            start,
+            end,
+            MatchBindings::default(),
+            target.first().copied(),
+            target.last().copied(),
+        )?
+        .is_some())
+    }
+}
+
+fn environment_matches<'a>(
     w: &Word,
     scope: ExecutionScope,
     axis: &[usize],
-    env: &SeqEnv,
+    positive: Option<impl Iterator<Item = &'a SeqEnvBranch>>,
+    negative: impl Iterator<Item = &'a SeqEnvBranch>,
     start: usize,
     end: usize,
     bindings: MatchBindings,
     first_target: Option<usize>,
     last_target: Option<usize>,
 ) -> Result<Option<(MatchBindings, InsertAffinity)>, EngineError> {
-    let positive = if env.positive.is_empty() {
+    let positive = if positive.is_none() {
         Some((bindings, InsertAffinity::Left))
     } else {
         let mut found = None;
-        for branch in &env.positive {
+        for branch in positive.into_iter().flatten() {
             if let Some(bindings) = env_branch_matches(
                 w,
                 scope,
@@ -1449,7 +1519,7 @@ fn environment_matches(
     let Some((positive, affinity)) = positive else {
         return Ok(None);
     };
-    for branch in &env.negative {
+    for branch in negative {
         if env_branch_matches(
             w,
             scope,
@@ -1707,7 +1777,8 @@ pub fn rewrite_sequence_scoped(
                             w,
                             scope,
                             &axis,
-                            &clause.env,
+                            (!clause.env.positive.is_empty()).then(|| clause.env.positive.iter()),
+                            clause.env.negative.iter(),
                             start,
                             matched.end,
                             matched.bindings,
@@ -2041,9 +2112,10 @@ pub fn shift(w: &Word, tier: SymId, n: u32, ward: Ward) -> Result<Vec<Action>, E
     };
     let mut actions = Vec::new();
     for (si, a) in t.seq.iter().enumerate() {
-        for l in a.links.iter() {
-            let old = AnchorRef::new(level, l.index);
-            actions.push(primitives::delink(tier, si, old));
+        // Remove all frozen source edges before adding destinations. A
+        // destination may coincide with another edge's source.
+        actions.extend(a.links.iter().map(|&old| primitives::delink(tier, si, old)));
+        for l in &a.links {
             let ni = l.index as i64 + delta;
             if (0..count).contains(&ni) {
                 actions.push(primitives::associate(

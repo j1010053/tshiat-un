@@ -24,6 +24,8 @@ pub enum Tok {
     Colon,
     #[token("&")]
     Amp,
+    #[token("~")]
+    Tilde,
     #[token("=>")]
     #[token("→")]
     Arrow,

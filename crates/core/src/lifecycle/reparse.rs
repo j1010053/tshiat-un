@@ -6,7 +6,7 @@
 //! length (two moras on one vowel after `dominate`) is kept, while moras left
 //! empty or on an onset are removed and their links float (D14).
 
-use super::commit::{origin_morphs_for_anchor, remap_upper_layer};
+use super::commit::remap_upper_layer;
 use crate::repr::intern::SymId;
 use crate::repr::melody::Links;
 use crate::repr::prosody::{AnchorRef, Level, Span};
@@ -240,7 +240,7 @@ pub fn reparse(before: &Word, spec: &ParseSpec) -> (Word, ReparseReport) {
             }
             if let (true, Some(lost)) = (links.is_empty(), dropped) {
                 autoseg.origin = Some(coordinate(lost.index));
-                autoseg.origin_morphs = origin_morphs_for_anchor(before, lost);
+                autoseg.origin_morphs = before.anchor_morphs(lost, None);
                 report.floated += 1;
             } else if let Some(origin) = autoseg.origin {
                 autoseg.origin = Some(coordinate(origin));
